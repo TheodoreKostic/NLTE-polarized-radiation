@@ -5,7 +5,8 @@ This guide follows the model-file workflow in
 It calculates emergent Stokes spectra for prescribed atmospheric properties,
 level populations and radiation-field tensors. It is the forward-model part of
 the [response-function plan](flow.md); it does **not** calculate response
-functions or iterate the radiation field to NLTE self-consistency.
+functions self-consistently or iterate the radiation field to NLTE
+self-consistency. Optional magnetic RFs are computed with those inputs fixed.
 
 ## Why can U and V appear?
 
@@ -387,6 +388,35 @@ The derivative is with respect
 to a **nodal field value**, not a response density per unit height or optical
 depth; it depends on the chosen depth discretization.
 
+Add `--rf-per-km` to save and plot an approximate response density per km
+instead of the default nodal RF. This divides each nodal RF by its
+trapezoidal height weight: half the distance between its two neighbors for
+an interior node, or half the adjacent interval at either endpoint. The
+weights always use the full model height grid, even when only some
+`--rf-depth` nodes are selected. For example:
+
+```bash
+python Polarization-in-spectral-lines/SolveRTE/plot_physical_flow.py \
+  --solver delo --b-field 0 0 5 --mu 0.5 \
+  --rf-depth all --rf-step 0.2 --rf-emergent-only --rf-maps-only \
+  --rf-npz-parameters --rf-per-km \
+  --outdir Polarization-in-spectral-lines/SolveRTE/plots_magnetic_rf_all
+```
+
+In the NPZ, `response_normalization` is `nodal` or `per_km`; the latter
+has CGS Stokes units per gauss per km. The `stokes` array is unchanged.
+For a small nodal field change, sum nodal RF times the change, or equivalently
+sum the per-km RF times the change **and** the corresponding height weight.
+The per-km result is a grid-based density estimate, not a separately computed
+continuous kernel; test depth-grid convergence. It does not add NLTE feedback
+or remove the fixed-input model's limitations.
+
+Per-km RF files have a `_per_km` suffix before the extension, including
+`magnetic_response_per_km.npz` and parameterized NPZ and plot names. Thus
+they do not overwrite nodal RF files, though existing overwrite rules still
+apply within each normalization. The ordinary emergent spectrum plots are
+unchanged and can still be overwritten.
+
 With `--rf-npz-parameters`, the NPZ filename includes the field components
 and finite-difference step, for example
 `magnetic_response_Bx_0.0_By_0.0_Bz_5.0_step_0.1.npz`. This option refuses
@@ -402,13 +432,14 @@ field components and finite-difference step in gauss, for example
 `rf_map_Bx_Bx_40.0_By_25.0_Bz_30.0_step_0.1.png`. Changing those values
 produces distinct map files. Other options, such as the viewing angle,
 model or wavelength grid, are not included in the map filenames. Per-node
-plot filenames also remain unchanged and can be overwritten; use separate
-output directories to preserve runs that differ in those options.
+plot filenames can also be overwritten within the same normalization; use
+separate output directories to preserve runs that differ in those options.
 
 Each panel represents one Stokes component:
 the horizontal axis is absolute wavelength in nm, the vertical axis is the
 height of the **perturbed node**, and color gives the signed absolute
-response in W m$^{-2}$ nm$^{-1}$ sr$^{-1}$ G$^{-1}$. Each panel has its
+response in W m$^{-2}$ nm$^{-1}$ sr$^{-1}$ G$^{-1}$ (also per km with
+`--rf-per-km`). Each panel has its
 own symmetric color scale. If not all heights are selected, gray bands mark
 uncomputed nodes, not zero response; explicit `--rf-depth` selections do not
 interpolate missing heights. The ray is the one closest to `mu=0.5`.
@@ -418,7 +449,7 @@ Stokes responses against output height at the wavelength closest to line
 center. `rf_emergent_depthINDEX.png` shows the emergent spectral responses
 in SI intensity per nm per gauss; the propagation plots use per Hz per
 gauss. Both use the ray closest to `mu=0.5` and show absolute, not fractional,
-Stokes responses. The dashed line in the height plot marks the perturbed
+Stokes responses; `--rf-per-km` adds per km to these units. The dashed line in the height plot marks the perturbed
 node. `--rf-maps-only` skips both kinds of per-node plot;
 `--rf-emergent-only` also omits propagation plots because those output depths
 were not stored. Only rays directed away from the perturbation carry its
@@ -428,7 +459,8 @@ With `--rf-propagation-maps`, each selected node also gets a
 `rf_propagation_map_depthINDEX.png`: wavelength is on the x-axis, **output
 height** is on the y-axis, and the dashed line marks the fixed perturbation
 height. The three rows correspond to Bx, By and Bz, and the four columns to
-I, Q, U and V. Color shows the signed absolute response per nm per gauss,
+I, Q, U and V. Color shows the signed absolute response per nm per gauss
+(also per km with `--rf-per-km`),
 with an independent symmetric scale in each panel. These maps require the
 full-depth response and cannot be used with `--rf-emergent-only`.
 `--rf-output-height-range-km MIN MAX` optionally zooms their vertical axes;

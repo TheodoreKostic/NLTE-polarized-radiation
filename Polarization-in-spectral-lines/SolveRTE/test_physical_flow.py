@@ -13,7 +13,7 @@ from plot_model_file import (
 )
 from plot_physical_flow import (continuum_from_line_center, magnetic_response, model_parameters,
                                 physical_flow, plot_magnetic_propagation_maps, plot_magnetic_response,
-                                plot_magnetic_response_maps,
+                                plot_magnetic_response_maps, response_per_km,
                                 plot_spectra, wavelength_grid)
 
 
@@ -230,6 +230,45 @@ class PhysicalFlowTests(unittest.TestCase):
             import os
             self.assertEqual(sorted(os.listdir(folder)), ["rf_emergent_depth1.png", "rf_propagation_depth1.png"])
 
+    def test_per_km_normalization_uses_full_grid_for_selected_nodes(self):
+        heights = [100., 80., 30., 0.]
+        indices = [3, 1, 0]
+        response = np.arange(1., 19.).reshape(2, 3, 3)
+        original = response.copy()
+        density = response_per_km(response, indices, heights)
+        weights = np.array([15., 35., 10.])
+        np.testing.assert_allclose(density * weights[None, :, None], response)
+        np.testing.assert_array_equal(response, original)
+        for invalid_heights in ([100., 100., 0.], [100., np.nan, 0.], [100.]):
+            with self.assertRaises(ValueError):
+                response_per_km(response, indices, invalid_heights)
+        for invalid_indices in ([0, 0, 1], [0, 1, 4], [0., 1., 2.], []):
+            with self.assertRaises(ValueError):
+                response_per_km(response, invalid_indices, heights)
+        with self.assertRaises(ValueError):
+            response_per_km(response, [0, 1], heights)
+
+    def test_per_km_plot_units_and_filenames(self):
+        heights = [100., 60., 0.]
+        wavelength = self.wavelength[::10]
+        response = np.ones((3, 1, 3, 4, len(wavelength), 1, 1))
+        outputs = []
+
+        def capture(fig, path, *args, **kwargs):
+            outputs.append((str(path), [ax.get_ylabel() for ax in fig.axes]))
+
+        with tempfile.TemporaryDirectory() as folder, patch("matplotlib.figure.Figure.savefig", capture):
+            plot_magnetic_response(response, [1], heights, wavelength, [0.5], self.line,
+                                   folder, per_km=True)
+            plot_magnetic_response_maps(response, [1], heights, wavelength, [0.5], folder,
+                                        B=[0, 0, 5], step=0.2, per_km=True)
+            plot_magnetic_propagation_maps(response, [1], heights, wavelength, [0.5],
+                                           folder, per_km=True)
+        self.assertEqual(len(outputs), 6)
+        for path, labels in outputs:
+            self.assertTrue(path.endswith("_per_km.png"))
+            self.assertTrue(any("per km" in label or r"km$^{-1}$" in label for label in labels))
+
     def test_emergent_maps_use_sampled_heights_and_per_nm_conversion(self):
         heights = np.array([100., 60., 0.])
         indices = [2, 0]
@@ -406,6 +445,26 @@ class PhysicalFlowTests(unittest.TestCase):
             self.assertTrue(os.path.isfile(os.path.join(folder, "rf_propagation_map_depth20.png")))
             self.assertTrue(os.path.isfile(os.path.join(
                 folder, "rf_map_Bx_Bx_40.0_By_25.0_Bz_30.0_step_0.02.png")))
+            subprocess.run(
+                [sys.executable, script, "--solver", "delo",
+                 "--n-lambda", "5", "--mu", "0.5", "--b-field", "40", "25", "30",
+                 "--rf-depth", "20", "--rf-step", "0.02", "--rf-per-km",
+                 "--rf-emergent-only", "--rf-maps-only", "--rf-npz-parameters",
+                 "--outdir", folder],
+                check=True, capture_output=True, text=True,
+                env={**os.environ, "MPLBACKEND": "Agg", "PYTHONDONTWRITEBYTECODE": "1"},
+            )
+            density_path = os.path.join(
+                folder, "magnetic_response_Bx_40.0_By_25.0_Bz_30.0_step_0.02_per_km.npz")
+            with np.load(os.path.join(folder, "magnetic_response.npz")) as nodal, \
+                    np.load(density_path) as density:
+                self.assertEqual(nodal["response_normalization"], "nodal")
+                self.assertEqual(density["response_normalization"], "per_km")
+                expected = response_per_km(nodal["response"][:, :, :1], [20], self.col["height_km"])
+                np.testing.assert_allclose(density["response"], expected, rtol=1e-12, atol=0)
+                np.testing.assert_array_equal(density["stokes"], nodal["stokes"])
+            self.assertTrue(os.path.isfile(os.path.join(
+                folder, "rf_map_Bx_Bx_40.0_By_25.0_Bz_30.0_step_0.02_per_km.png")))
 
     def test_parameterized_npz_names_and_refuses_existing_file(self):
         import io
