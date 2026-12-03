@@ -341,6 +341,108 @@ Changing the field alone keeps the input moments, populations and inferred
 static continuum fixed. Varying `--d2` changes the assumed elastic
 depolarization; the file's broadening rate is not a measurement of D2.
 
+## Magnetic response functions
+
+The optional `--rf-depth` computes responses to the three Cartesian magnetic
+field components at selected **zero-based depth nodes**, with index 0 at the
+top. For example:
+
+```bash
+python Polarization-in-spectral-lines/SolveRTE/plot_physical_flow.py \
+  --solver delo --b-field 40 25 30 --mu 0.5 \
+  --rf-depth 20 40 --rf-step 0.01 --rf-propagation-maps \
+  --outdir Polarization-in-spectral-lines/SolveRTE/plots_magnetic_rf
+```
+
+For wavelength–height maps at all nodes without storing the response at
+every output depth or creating individual plots for every node:
+
+```bash
+python Polarization-in-spectral-lines/SolveRTE/plot_physical_flow.py \
+  --solver delo --b-field 40 25 30 --mu 0.5 \
+  --rf-depth all --rf-step 0.1 --rf-emergent-only --rf-maps-only --rf-npz-parameters \
+  --outdir Polarization-in-spectral-lines/SolveRTE/plots_magnetic_rf_all
+```
+
+Choose `--rf-step` by checking convergence for the model and depths of
+interest; 0.1 G is an example, not a universally validated choice.
+
+For each selected node and field component, the code computes two complete
+DELO formal solutions at `B +/- rf_step`, with only that node perturbed. It
+divides their difference by `2 * rf_step`. Both emission and all propagation
+coefficients change, including the optical-depth increments. The atmospheric
+structure, J tensors, populations, continuum opacity and boundary conditions
+are fixed: this is a **partial response of the fixed-input forward model**, not
+a response including NLTE feedback. An unresolved field is averaged within
+each forward calculation using the selected quadrature.
+
+The default output `magnetic_response.npz` contains `response` in CGS Stokes units
+per gauss, with axes `[Bx/By/Bz, perturbed_node, output_node, I/Q/U/V,
+wavelength, mu, phi]`. `depth_indices` maps the second axis to the model;
+`stokes` is the unperturbed result and `height_km`, `wavelength_cm`, `mu`,
+field and calculation options accompany it. `output_depth_indices` maps the
+output-node axis to the model. With `--rf-emergent-only`, that axis contains
+only index 0 while `stokes` retains the full unperturbed depth grid.
+The derivative is with respect
+to a **nodal field value**, not a response density per unit height or optical
+depth; it depends on the chosen depth discretization.
+
+With `--rf-npz-parameters`, the NPZ filename includes the field components
+and finite-difference step, for example
+`magnetic_response_Bx_0.0_By_0.0_Bz_5.0_step_0.1.npz`. This option refuses
+to overwrite an existing NPZ with the same name. The filename does not
+include other options such as viewing angle, model, or selected depths, so
+use a different output directory if those differ but the field and step do
+not. Without this option, the fixed `magnetic_response.npz` name retains its
+previous overwrite behavior.
+
+The `rf_map_Bx_...png`, `rf_map_By_...png` and `rf_map_Bz_...png` files show
+the emergent responses at output node 0. Their filenames include the constant
+field components and finite-difference step in gauss, for example
+`rf_map_Bx_Bx_40.0_By_25.0_Bz_30.0_step_0.1.png`. Changing those values
+produces distinct map files. Other options, such as the viewing angle,
+model or wavelength grid, are not included in the map filenames. Per-node
+plot filenames also remain unchanged and can be overwritten; use separate
+output directories to preserve runs that differ in those options.
+
+Each panel represents one Stokes component:
+the horizontal axis is absolute wavelength in nm, the vertical axis is the
+height of the **perturbed node**, and color gives the signed absolute
+response in W m$^{-2}$ nm$^{-1}$ sr$^{-1}$ G$^{-1}$. Each panel has its
+own symmetric color scale. If not all heights are selected, gray bands mark
+uncomputed nodes, not zero response; explicit `--rf-depth` selections do not
+interpolate missing heights. The ray is the one closest to `mu=0.5`.
+
+For every selected node, `rf_propagation_depthINDEX.png` shows the four
+Stokes responses against output height at the wavelength closest to line
+center. `rf_emergent_depthINDEX.png` shows the emergent spectral responses
+in SI intensity per nm per gauss; the propagation plots use per Hz per
+gauss. Both use the ray closest to `mu=0.5` and show absolute, not fractional,
+Stokes responses. The dashed line in the height plot marks the perturbed
+node. `--rf-maps-only` skips both kinds of per-node plot;
+`--rf-emergent-only` also omits propagation plots because those output depths
+were not stored. Only rays directed away from the perturbation carry its
+influence, apart from the two cells adjacent to a node.
+
+With `--rf-propagation-maps`, each selected node also gets a
+`rf_propagation_map_depthINDEX.png`: wavelength is on the x-axis, **output
+height** is on the y-axis, and the dashed line marks the fixed perturbation
+height. The three rows correspond to Bx, By and Bz, and the four columns to
+I, Q, U and V. Color shows the signed absolute response per nm per gauss,
+with an independent symmetric scale in each panel. These maps require the
+full-depth response and cannot be used with `--rf-emergent-only`.
+`--rf-output-height-range-km MIN MAX` optionally zooms their vertical axes;
+the color scales still use all output heights. Use a separate output
+directory to preserve existing maps when changing the zoom.
+
+The result requires six additional full solves per selected node and its
+memory grows with the number of input nodes, stored output nodes, wavelengths
+and rays. `--rf-emergent-only` reduces stored RF memory but does not reduce
+the number of full forward solves. Start with a few nodes. Repeat with smaller and larger `--rf-step`
+and check convergence: too large a step is nonlinear, while too small a step
+amplifies roundoff. Refining the depth grid also changes the nodal
+perturbation's spatial support and therefore the numerical RF.
+
 ## Scope and limitations
 
 - The input populations are from a multilevel NLTE calculation, but the
@@ -357,6 +459,6 @@ depolarization; the file's broadening rate is not a measurement of D2.
 - The input file flags preliminary, uncertain collisional rates. Results are
   therefore model-dependent; agreement with a plot is not validation of the
   approximation or of the rates.
-- The formal solver synthesizes spectra for fixed coefficients. It does not
-  update populations, radiation moments or the continuum, and does not yet
-  propagate magnetic response functions.
+- The formal solver synthesizes spectra for fixed coefficients. The optional
+  magnetic RFs recompute those coefficients but do not update populations,
+  radiation moments or the continuum.

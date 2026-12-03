@@ -11,7 +11,9 @@ from plot_model_file import (
     DEFAULT_MODEL, build_grid, cumulative_tau, read_model,
     resolve_model, transfer,
 )
-from plot_physical_flow import (continuum_from_line_center, model_parameters, physical_flow,
+from plot_physical_flow import (continuum_from_line_center, magnetic_response, model_parameters,
+                                physical_flow, plot_magnetic_propagation_maps, plot_magnetic_response,
+                                plot_magnetic_response_maps,
                                 plot_spectra, wavelength_grid)
 
 
@@ -163,6 +165,299 @@ class PhysicalFlowTests(unittest.TestCase):
             physical_flow(self.col, self.line, self.v_turb, wavelength, self.mu, B=field)
         with self.assertRaisesRegex(ValueError, "D2"):
             physical_flow(self.col, self.line, self.v_turb, wavelength, self.mu, D2=-1.)
+
+    def test_magnetic_response_propagates_and_predicts_perturbed_stokes(self):
+        col = {key: value[::20] for key, value in self.col.items()}
+        v_turb = self.v_turb[::20]
+        wavelength = self.wavelength[::5]
+        n = len(col["height_km"])
+        field = np.tile([40., 25., 30.], (n, 1))
+        depth = n // 2
+        args = (col, self.line, v_turb, wavelength, np.array([0.5]))
+        baseline, rf = magnetic_response(*args, [depth], step=0.02, B=field,
+                                         continuum=False, gamma=np.pi / 2)
+        finer_baseline, finer = magnetic_response(*args, [depth], step=0.01, B=field,
+                                                   continuum=False, gamma=np.pi / 2)
+        top_baseline, top = magnetic_response(*args, [depth], step=0.01, B=field,
+                                               continuum=False, gamma=np.pi / 2,
+                                               emergent_only=True)
+        self.assertEqual(rf.shape, (3, 1, n, 4, len(wavelength), 1, 1))
+        np.testing.assert_array_equal(baseline, finer_baseline)
+        np.testing.assert_array_equal(top_baseline, finer_baseline)
+        np.testing.assert_array_equal(top, finer[:, :, :1])
+        for component in range(3):
+            change = 0.04
+            perturbed = field.copy()
+            perturbed[depth, component] += change
+            actual = physical_flow(*args, solver="delo", B=perturbed, continuum=False,
+                                   gamma=np.pi / 2)[-1] - baseline
+            prediction = finer[component, 0] * change
+            scale = np.max(np.abs(actual))
+            self.assertGreater(scale, 0.)
+            self.assertLess(np.max(np.abs(actual - prediction)) / scale, 0.02)
+            self.assertLess(np.max(np.abs(rf[component, 0] - finer[component, 0]))
+                            / np.max(np.abs(finer[component, 0])), 0.01)
+            # For outward rays a node affects the two adjacent cells but not
+            # an output on the incoming side beyond its nearest neighbor.
+            np.testing.assert_array_equal(finer[component, 0, depth + 1:], 0.)
+            np.testing.assert_array_equal(finer[component, 0, -1], 0.)
+            self.assertGreater(np.max(np.abs(finer[component, 0, :depth + 1])), 0.)
+        np.testing.assert_array_equal(field, np.tile([40., 25., 30.], (n, 1)))
+
+    def test_magnetic_response_zero_mean_and_unresolved_field(self):
+        col = {key: value[::40] for key, value in self.col.items()}
+        args = (col, self.line, self.v_turb[::40], self.wavelength[::10], [0.5])
+        for unresolved in (0., 10.):
+            baseline, rf = magnetic_response(*args, [1], step=0.02, B=[0., 0., 0.],
+                                               B_unres=unresolved, n_theta=2, n_chi=4,
+                                               continuum=False)
+            self.assertTrue(np.all(np.isfinite(rf)))
+            self.assertGreater(np.max(np.abs(rf[:, :, 0])), 0.)
+            np.testing.assert_array_equal(rf[:, :, -1], 0.)
+            self.assertTrue(np.all(np.isfinite(baseline)))
+
+    def test_magnetic_response_validation_and_plots(self):
+        col = {key: value[::40] for key, value in self.col.items()}
+        args = (col, self.line, self.v_turb[::40], self.wavelength[::10], [0.5])
+        for indices, step in (([], 0.01), ([0, 0], 0.01), ([-1], 0.01),
+                              ([len(col["height_km"])], 0.01), ([0.5], 0.01), ([0], 0.)):
+            with self.assertRaises(ValueError):
+                magnetic_response(*args, indices, step=step, continuum=False)
+        _, rf = magnetic_response(*args, [1], continuum=False, B=[20., 10., 5.])
+        with tempfile.TemporaryDirectory() as folder:
+            plot_magnetic_response(rf, [1], col["height_km"], self.wavelength[::10],
+                                   np.array([0.5]), self.line, folder)
+            import os
+            self.assertEqual(sorted(os.listdir(folder)), ["rf_emergent_depth1.png", "rf_propagation_depth1.png"])
+
+    def test_emergent_maps_use_sampled_heights_and_per_nm_conversion(self):
+        heights = np.array([100., 60., 0.])
+        indices = [2, 0]
+        wavelength = self.wavelength[::10]
+        response = np.zeros((3, 2, 3, 4, len(wavelength), 1, 1))
+        response[0, 0, 0, 0, :, 0, 0] = [1., -2., 3., -4.]
+        response[0, 1, 0, 0, :, 0, 0] = [5., 6., 7., 8.]
+        response[:, :, 1:] = 999.
+        plots = []
+
+        def capture(fig, path, *args, **kwargs):
+            fig.canvas.draw()
+            ax = fig.axes[0]
+            plots.append((str(path), ax.collections[0].get_array().copy(),
+                          ax.collections[0].get_coordinates().copy(),
+                          ax.xaxis.get_major_formatter().get_offset(),
+                          ax.collections[0].get_clim(), ax.get_ylabel(), fig._suptitle.get_text()))
+
+        with tempfile.TemporaryDirectory() as folder, patch("matplotlib.figure.Figure.savefig", capture):
+            plot_magnetic_response_maps(response, indices, heights, wavelength, [0.5], folder,
+                                        B=[40., -25., 30.], step=0.01)
+        path, image, coordinates, offset, clim, ylabel, title = plots[0]
+        conversion = C_LIGHT / wavelength**2 * 1e-7 / 1e3
+        image = image.reshape((3, len(wavelength)))
+        np.testing.assert_allclose(image[0], np.array([1., -2., 3., -4.]) * conversion)
+        self.assertTrue(np.all(image.mask[1]))
+        np.testing.assert_allclose(image[2], np.array([5., 6., 7., 8.]) * conversion)
+        np.testing.assert_allclose(coordinates[:, 0, 1], [0., 30., 80., 100.])
+        self.assertTrue(path.endswith("rf_map_Bx_Bx_40.0_By_-25.0_Bz_30.0_step_0.01.png"))
+        self.assertTrue(offset)
+        self.assertAlmostEqual(clim[0], -clim[1])
+        self.assertEqual(ylabel, "Height [km]")
+        self.assertEqual(title, "Emergent fixed-J, fixed-population RF to Bx; mu=0.5"
+                         "\nB=(40.0, -25.0, 30.0) G; finite-difference step=0.01 G")
+        self.assertEqual(len(plots), 3)
+
+    def test_map_names_preserve_field_and_step(self):
+        heights = np.array([100., 0.])
+        wavelength = self.wavelength[::10]
+        response = np.zeros((3, 2, 1, 4, len(wavelength), 1, 1))
+        outputs = []
+
+        def capture(fig, path, *args, **kwargs):
+            outputs.append((str(path), fig._suptitle.get_text()))
+
+        with tempfile.TemporaryDirectory() as folder, patch("matplotlib.figure.Figure.savefig", capture):
+            for field, step in (([40., 25., 30.], 0.01),
+                                ([np.nextafter(40., np.inf), 25., 30.], 0.01),
+                                ([40., 25., 30.], np.nextafter(0.01, np.inf))):
+                plot_magnetic_response_maps(response, [1, 0], heights, wavelength, [0.5], folder,
+                                            B=field, step=step)
+        bx_paths = [outputs[i][0] for i in (0, 3, 6)]
+        self.assertEqual(len(set(bx_paths)), 3)
+        self.assertTrue(bx_paths[0].endswith("rf_map_Bx_Bx_40.0_By_25.0_Bz_30.0_step_0.01.png"))
+        for _, title in outputs:
+            self.assertEqual(len(title.splitlines()), 2)
+
+    def test_emergent_spectral_rf_uses_per_nm_and_absolute_wavelength_axis(self):
+        wavelength = self.wavelength[::10]
+        response = np.zeros((3, 1, 1, 4, len(wavelength), 1, 1))
+        response[0, 0, 0, 0, :, 0, 0] = [1., -2., 3., -4.]
+        plots = []
+
+        def capture(fig, path, *args, **kwargs):
+            fig.canvas.draw()
+            ax = fig.axes[0]
+            plots.append((ax.lines[0].get_xdata().copy(), ax.lines[0].get_ydata().copy(),
+                          ax.xaxis.get_major_formatter().get_offset(), ax.get_ylabel()))
+
+        with tempfile.TemporaryDirectory() as folder, patch("matplotlib.figure.Figure.savefig", capture):
+            plot_magnetic_response(response, [1], [100., 50., 0.], wavelength,
+                                   [0.5], self.line, folder, emergent_only=True)
+        x, y, offset, ylabel = plots[0]
+        np.testing.assert_allclose(x, wavelength * 1e7)
+        np.testing.assert_allclose(y, np.array([1., -2., 3., -4.])
+                                   * C_LIGHT / wavelength**2 * 1e-7 / 1e3)
+        self.assertTrue(offset)
+        self.assertIn("per nm per G", ylabel)
+
+    def test_propagation_maps_use_output_heights_and_fixed_input_node(self):
+        heights = np.array([100., 60., 0.])
+        indices = [2, 0]
+        wavelength = self.wavelength[::10]
+        response = np.zeros((3, 2, 3, 4, len(wavelength), 1, 1))
+        response[0, 0, :, 0, :, 0, 0] = np.array([1., 2., 3.])[:, None]
+        response[0, 1, :, 0, :, 0, 0] = np.array([-4., -5., -6.])[:, None]
+        plots = []
+
+        def capture(fig, path, *args, **kwargs):
+            fig.canvas.draw()
+            ax = fig.axes[0]
+            plots.append((str(path), ax.collections[0].get_array().copy(),
+                          ax.collections[0].get_coordinates().copy(),
+                          ax.lines[0].get_ydata(), ax.xaxis.get_major_formatter().get_offset(),
+                          ax.collections[0].get_clim(), ax.get_ylabel(), ax.get_ylim()))
+
+        with tempfile.TemporaryDirectory() as folder, patch("matplotlib.figure.Figure.savefig", capture):
+            plot_magnetic_propagation_maps(response, indices, heights, wavelength, [0.5], folder,
+                                           height_limits=(10., 90.))
+            with self.assertRaisesRegex(ValueError, "every output depth"):
+                plot_magnetic_propagation_maps(response[:, :, :1], indices, heights, wavelength, [0.5], folder)
+            with self.assertRaisesRegex(ValueError, "increasing heights"):
+                plot_magnetic_propagation_maps(response, indices, heights, wavelength, [0.5], folder,
+                                               height_limits=(90., 10.))
+        conversion = C_LIGHT / wavelength**2 * 1e-7 / 1e3
+        self.assertEqual(len(plots), 2)
+        for i, (path, image, coordinates, marker, offset, clim, ylabel, ylim) in enumerate(plots):
+            expected = ([3., 2., 1.] if i == 0 else [-6., -5., -4.])
+            np.testing.assert_allclose(image.reshape(3, -1), np.array(expected)[:, None] * conversion)
+            np.testing.assert_allclose(coordinates[:, 0, 1], [0., 30., 80., 100.])
+            np.testing.assert_allclose(marker, [heights[indices[i]]] * 2)
+            self.assertIn(f"rf_propagation_map_depth{indices[i]}.png", path)
+            self.assertEqual(ylabel, "Output height [km]")
+            np.testing.assert_array_equal(ylim, [10., 90.])
+            self.assertTrue(offset)
+            self.assertAlmostEqual(clim[0], -clim[1])
+
+    def test_all_depth_cli_and_emergent_only_output(self):
+        import os
+        import sys
+        from plot_physical_flow import main
+
+        n = len(self.col["height_km"])
+        baseline = np.zeros((n, 4, 5, 1, 1))
+        rf = np.zeros((3, n, 1, 4, 5, 1, 1))
+        flow_result = (np.zeros(5), np.zeros(1), np.zeros(1), np.zeros(1), baseline)
+        with tempfile.TemporaryDirectory() as folder, \
+                patch.object(sys, "argv", ["plot_physical_flow.py", "--solver", "delo",
+                                         "--n-lambda", "5", "--mu", "0.5", "--line-only",
+                                         "--rf-depth", "all", "--rf-emergent-only", "--rf-maps-only",
+                                         "--outdir", folder]), \
+                patch("plot_physical_flow.physical_flow", return_value=flow_result), \
+                patch("plot_physical_flow.magnetic_response", return_value=(baseline, rf)) as calculate, \
+                patch("plot_physical_flow.plot_spectra"), \
+                patch("plot_physical_flow.plot_magnetic_response_maps") as maps, \
+                patch("plot_physical_flow.plot_magnetic_response") as per_node:
+            main()
+            np.testing.assert_array_equal(calculate.call_args.args[5], np.arange(n))
+            self.assertTrue(calculate.call_args.kwargs["emergent_only"])
+            maps.assert_called_once()
+            np.testing.assert_array_equal(maps.call_args.kwargs["B"], [0., 0., 0.])
+            self.assertEqual(maps.call_args.kwargs["step"], 0.01)
+            per_node.assert_not_called()
+            with np.load(os.path.join(folder, "magnetic_response.npz")) as data:
+                np.testing.assert_array_equal(data["depth_indices"], np.arange(n))
+                np.testing.assert_array_equal(data["output_depth_indices"], [0])
+                self.assertEqual(data["response"].shape, rf.shape)
+
+    def test_magnetic_response_cli_writes_reusable_data(self):
+        import os
+        import subprocess
+        import sys
+
+        script = os.path.join(os.path.dirname(__file__), "plot_physical_flow.py")
+        with tempfile.TemporaryDirectory() as folder:
+            subprocess.run(
+                [sys.executable, script, "--solver", "delo",
+                 "--n-lambda", "5", "--mu", "0.5", "--b-field", "40", "25", "30",
+                 "--rf-depth", "20", "--rf-step", "0.02", "--rf-propagation-maps",
+                 "--outdir", folder],
+                check=True, capture_output=True, text=True,
+                env={**os.environ, "MPLBACKEND": "Agg", "PYTHONDONTWRITEBYTECODE": "1"},
+            )
+            with np.load(os.path.join(folder, "magnetic_response.npz")) as data:
+                n = len(self.col["height_km"])
+                self.assertEqual(data["response"].shape, (3, 1, n, 4, 5, 1, 1))
+                self.assertEqual(data["stokes"].shape, (n, 4, 5, 1, 1))
+                np.testing.assert_array_equal(data["depth_indices"], [20])
+                self.assertEqual(data["step_gauss"], 0.02)
+                self.assertTrue(data["continuum"])
+                self.assertTrue(np.all(np.isfinite(data["response"])))
+            self.assertTrue(os.path.isfile(os.path.join(folder, "rf_propagation_depth20.png")))
+            self.assertTrue(os.path.isfile(os.path.join(folder, "rf_emergent_depth20.png")))
+            self.assertTrue(os.path.isfile(os.path.join(folder, "rf_propagation_map_depth20.png")))
+            self.assertTrue(os.path.isfile(os.path.join(
+                folder, "rf_map_Bx_Bx_40.0_By_25.0_Bz_30.0_step_0.02.png")))
+
+    def test_parameterized_npz_names_and_refuses_existing_file(self):
+        import io
+        import os
+        import sys
+        from plot_physical_flow import main
+
+        n = len(self.col["height_km"])
+        baseline = np.zeros((n, 4, 5, 1, 1))
+        rf = np.zeros((3, 1, 1, 4, 5, 1, 1))
+        flow_result = (np.zeros(5), np.zeros(1), np.zeros(1), np.zeros(1), baseline)
+        with tempfile.TemporaryDirectory() as folder, \
+                patch("plot_physical_flow.physical_flow", return_value=flow_result) as flow, \
+                patch("plot_physical_flow.magnetic_response", return_value=(baseline, rf)) as calculate, \
+                patch("plot_physical_flow.plot_spectra") as spectra, \
+                patch("plot_physical_flow.plot_magnetic_response_maps"):
+            base_args = ["plot_physical_flow.py", "--solver", "delo", "--n-lambda", "5",
+                         "--mu", "0.5", "--line-only", "--rf-depth", "1",
+                         "--rf-emergent-only", "--rf-maps-only", "--rf-npz-parameters",
+                         "--outdir", folder]
+            for bz, step in (("5", "0.1"), ("5", "0.5"), ("-5", "0.1")):
+                args = base_args + ["--b-field", "0", "0", bz, "--rf-step", step]
+                with patch.object(sys, "argv", args):
+                    main()
+                name = f"magnetic_response_Bx_0.0_By_0.0_Bz_{float(bz)}_step_{float(step)}.npz"
+                with np.load(os.path.join(folder, name)) as data:
+                    np.testing.assert_array_equal(data["field_gauss"], [0., 0., float(bz)])
+                    self.assertEqual(data["step_gauss"], float(step))
+                    np.testing.assert_array_equal(data["response"], rf)
+            self.assertEqual(len(os.listdir(folder)), 3)
+            path = os.path.join(folder, "magnetic_response_Bx_0.0_By_0.0_Bz_5.0_step_0.1.npz")
+            with open(path, "rb") as saved:
+                before = saved.read()
+            flow.reset_mock()
+            calculate.reset_mock()
+            spectra.reset_mock()
+            duplicate = base_args + ["--b-field", "0", "0", "5", "--rf-step", "0.1"]
+            with patch.object(sys, "argv", duplicate), patch("sys.stderr", new_callable=io.StringIO) as error:
+                with self.assertRaises(SystemExit) as result:
+                    main()
+                self.assertEqual(result.exception.code, 2)
+                self.assertIn("NPZ output already exists", error.getvalue())
+            flow.assert_not_called()
+            calculate.assert_not_called()
+            spectra.assert_not_called()
+            with open(path, "rb") as saved:
+                self.assertEqual(saved.read(), before)
+            with patch.object(sys, "argv", duplicate), patch("plot_physical_flow.os.path.lexists", return_value=False):
+                with self.assertRaises(FileExistsError):
+                    main()
+            with open(path, "rb") as saved:
+                self.assertEqual(saved.read(), before)
 
     def test_each_optional_tensor_component_affects_emergent_polarization(self):
         wavelength = self.wavelength[::5]

@@ -43,6 +43,9 @@ sensitive to rounding of the tabulated optical depths. --line-only omits this
 continuum. The continuum thermal emission and lower boundary use the Planck
 function at each wavelength; the line source function uses nu0. A nonzero
 velocity does not update the prescribed JKQ or inferred static continuum.
+With --rf-depth, centered full-DELO differences show how a perturbation of
+each Cartesian B component at selected depth nodes affects Stokes at every
+depth. The populations, radiation tensors, continuum and boundaries stay fixed.
 """
 import argparse
 import os
@@ -214,6 +217,209 @@ def physical_flow(col, line, v_turb, wavelength, mu, v_z=0.0, continuum=True, ga
     return nu, x, source, tau, stokes
 
 
+def magnetic_response(col, line, v_turb, wavelength, mu, depth_indices, step=0.01,
+                      v_z=0.0, continuum=True, gamma=0.0, B=None, B_unres=0.0,
+                      D2=0.0, n_theta=8, n_chi=8, emergent_only=False):
+    """Centered full-DELO response to a field perturbation at individual depth nodes.
+
+    Returns (baseline, response). The baseline Stokes field has shape
+    [output_depth, 4, wavelength, mu, 1]; response has shape
+    [field_component, perturbation_depth, output_depth, 4, wavelength, mu, 1],
+    in Stokes units per gauss. Field components are ordered Bx, By, Bz and
+    perturbation depths follow depth_indices. Each response is the derivative
+    with respect to the nodal field value in the discretized model, not an
+    integral kernel per unit length. With emergent_only=True, only output
+    depth 0 is stored in response; baseline still contains every output depth.
+
+    J^K_Q, populations, continuum, atmospheric parameters and boundary
+    conditions are fixed. The line emission and all seven propagation
+    coefficients, including their effect on optical depth, are recomputed by
+    physical_flow for each perturbation. Test step-size convergence; very
+    small steps can amplify floating-point noise. Storage scales with both
+    the number of selected perturbation depths and all output depths.
+    """
+    if not np.isfinite(step) or step <= 0:
+        raise ValueError("step must be finite and positive in gauss")
+    indices = np.asarray(depth_indices)
+    n = len(col["height_km"])
+    if (indices.ndim != 1 or indices.size == 0
+            or not np.issubdtype(indices.dtype, np.integer)
+            or np.any(indices < 0) or np.any(indices >= n)
+            or np.unique(indices).size != indices.size):
+        raise ValueError(f"depth_indices must be distinct integers in [0, {n})")
+    field = np.zeros((n, 3)) if B is None else np.asarray(B, dtype=float)
+    if field.shape == (3,):
+        field = np.broadcast_to(field, (n, 3))
+    if field.shape != (n, 3) or not np.all(np.isfinite(field)):
+        raise ValueError(f"B must be finite with shape (3,) or ({n}, 3)")
+    field = field.copy()
+    options = dict(v_z=v_z, continuum=continuum, gamma=gamma, solver="delo",
+                   B_unres=B_unres, D2=D2, n_theta=n_theta, n_chi=n_chi)
+    baseline = physical_flow(col, line, v_turb, wavelength, mu, B=field, **options)[-1]
+    output_depths = 1 if emergent_only else len(baseline)
+    response = np.empty((3, len(indices), output_depths) + baseline.shape[1:])
+    for component in range(3):
+        for position, depth in enumerate(indices):
+            plus, minus = field.copy(), field.copy()
+            plus[depth, component] += step
+            minus[depth, component] -= step
+            if plus[depth, component] == minus[depth, component]:
+                raise ValueError("step is too small to perturb the specified field")
+            forward = physical_flow(col, line, v_turb, wavelength, mu, B=plus, **options)[-1]
+            backward = physical_flow(col, line, v_turb, wavelength, mu, B=minus, **options)[-1]
+            response[component, position] = (forward[:output_depths] - backward[:output_depths]) / (2 * step)
+    if not np.all(np.isfinite(response)):
+        raise ValueError("magnetic response contains non-finite values")
+    return baseline, response
+
+
+def plot_magnetic_response(response, depth_indices, height_km, wavelength, mu, line, outdir,
+                           emergent_only=False):
+    """Plot depth propagation at line center and emergent spectral RF for one representative ray."""
+    os.makedirs(outdir, exist_ok=True)
+    ray = int(np.argmin(np.abs(np.asarray(mu) - 0.5)))
+    center = int(np.argmin(np.abs(np.asarray(wavelength) - line.lambda0)))
+    components, stokes = ("Bx", "By", "Bz"), ("I", "Q", "U", "V")
+    for position, depth in enumerate(depth_indices):
+        for kind in (("emergent",) if emergent_only else ("depth", "emergent")):
+            fig, axes = plt.subplots(3, 4, figsize=(18, 9), constrained_layout=True)
+            for component, label in enumerate(components):
+                for s, name in enumerate(stokes):
+                    ax = axes[component, s]
+                    if kind == "depth":
+                        x = height_km
+                        y = response[component, position, :, s, center, ray, 0]
+                        ax.axvline(height_km[depth], color="black", linestyle="--", linewidth=0.8)
+                        ax.set_xlabel("Output height [km]")
+                    else:
+                        x = wavelength * 1e7
+                        y = response[component, position, 0, s, :, ray, 0]
+                        ax.set_xlabel("Wavelength [nm]")
+                    if kind == "emergent":
+                        y = y * C_LIGHT / wavelength**2 * 1e-7
+                    ax.plot(x, y / W_TO_CGS)
+                    if kind == "emergent":
+                        format_spectral_axis(ax)
+                    unit = "nm" if kind == "emergent" else "Hz"
+                    ax.set_ylabel(f"d{name}/d{label} [SI per {unit} per G]")
+                    ax.grid(alpha=0.3)
+            detail = (f"line-center wavelength={wavelength[center] * 1e7:.6f} nm"
+                      if kind == "depth" else "emergent at top grid point")
+            fig.suptitle(f"Fixed-J, fixed-population RF; perturbation index {depth}, "
+                         f"height={height_km[depth]:g} km, mu={mu[ray]:g}; {detail}")
+            suffix = "propagation" if kind == "depth" else "emergent"
+            path = os.path.join(outdir, f"rf_{suffix}_depth{depth}.png")
+            fig.savefig(path, dpi=150)
+            plt.close(fig)
+            print(f"Saved {path}")
+
+
+def response_map_coordinates(height_km, wavelength):
+    """Return ascending height and wavelength cell edges and the SI per-nm conversion."""
+    height_km = np.asarray(height_km)
+    wavelength = np.asarray(wavelength)
+    if len(height_km) < 2 or np.any(np.diff(height_km) >= 0):
+        raise ValueError("height_km must contain at least two strictly decreasing heights")
+    heights = height_km[::-1]
+    height_edges = np.r_[heights[0], (heights[:-1] + heights[1:]) / 2, heights[-1]]
+    wavelength_nm = wavelength * 1e7
+    wavelength_edges = np.r_[wavelength_nm[0], (wavelength_nm[:-1] + wavelength_nm[1:]) / 2,
+                             wavelength_nm[-1]]
+    conversion = C_LIGHT / wavelength**2 * 1e-7 / W_TO_CGS
+    return height_edges, wavelength_edges, conversion
+
+
+def rf_parameter_suffix(B, step):
+    """Format the field components and finite-difference step for RF filenames."""
+    bx, by, bz = (str(float(value)) for value in B)
+    return f"_Bx_{bx}_By_{by}_Bz_{bz}_step_{float(step)}"
+
+
+def plot_magnetic_response_maps(response, depth_indices, height_km, wavelength, mu, outdir, B, step):
+    """Plot emergent nodal RFs; blank rows are uncomputed nodes."""
+    height_km = np.asarray(height_km)
+    wavelength = np.asarray(wavelength)
+    indices = np.asarray(depth_indices)
+    field = np.asarray(B, dtype=float)
+    if field.shape != (3,) or not np.all(np.isfinite(field)):
+        raise ValueError("B must be a finite Cartesian vector with shape (3,)")
+    if not np.isfinite(step) or step <= 0:
+        raise ValueError("step must be finite and positive in gauss")
+    field_values = tuple(str(float(value)) for value in field)
+    step_value = str(float(step))
+    height_edges, wavelength_edges, conversion = response_map_coordinates(height_km, wavelength)
+    ray = int(np.argmin(np.abs(np.asarray(mu) - 0.5)))
+    os.makedirs(outdir, exist_ok=True)
+    cmap = plt.get_cmap("RdBu_r").copy()
+    cmap.set_bad("0.7")
+    for component, label in enumerate(("Bx", "By", "Bz")):
+        fig, axes = plt.subplots(1, 4, figsize=(18, 5), constrained_layout=True)
+        for s, name in enumerate(("I", "Q", "U", "V")):
+            values = np.full((len(height_km), len(wavelength)), np.nan)
+            values[indices] = response[component, :, 0, s, :, ray, 0] * conversion
+            values = np.ma.masked_invalid(values[::-1])
+            limit = np.max(np.abs(values)) if values.count() else 0.
+            if limit == 0:
+                limit = 1e-30
+            ax = axes[s]
+            image = ax.pcolormesh(wavelength_edges, height_edges, values, cmap=cmap,
+                                  vmin=-limit, vmax=limit, shading="flat")
+            ax.set_title(f"d{name}/d{label}")
+            ax.set_xlabel("Wavelength [nm]")
+            ax.set_ylabel("Height [km]")
+            format_spectral_axis(ax)
+            fig.colorbar(image, ax=ax, label=r"W m$^{-2}$ nm$^{-1}$ sr$^{-1}$ G$^{-1}$")
+        fig.suptitle(f"Emergent fixed-J, fixed-population RF to {label}; mu={mu[ray]:g}"
+                     f"\nB=({', '.join(field_values)}) G; finite-difference step={step_value} G")
+        path = os.path.join(outdir, f"rf_map_{label}{rf_parameter_suffix(field, step)}.png")
+        fig.savefig(path, dpi=150)
+        plt.close(fig)
+        print(f"Saved {path}")
+
+
+def plot_magnetic_propagation_maps(response, depth_indices, height_km, wavelength, mu, outdir,
+                                   height_limits=None):
+    """Plot wavelength versus output-height RFs for each fixed perturbation node."""
+    height_km = np.asarray(height_km)
+    wavelength = np.asarray(wavelength)
+    if response.shape[2] != len(height_km):
+        raise ValueError("propagation maps require responses at every output depth")
+    if height_limits is not None:
+        height_limits = np.asarray(height_limits, dtype=float)
+        if (height_limits.shape != (2,) or not np.all(np.isfinite(height_limits))
+                or height_limits[0] >= height_limits[1]):
+            raise ValueError("height_limits must contain finite, increasing heights in km")
+    height_edges, wavelength_edges, conversion = response_map_coordinates(height_km, wavelength)
+    ray = int(np.argmin(np.abs(np.asarray(mu) - 0.5)))
+    os.makedirs(outdir, exist_ok=True)
+    for position, depth in enumerate(depth_indices):
+        fig, axes = plt.subplots(3, 4, figsize=(20, 13), constrained_layout=True)
+        for component, label in enumerate(("Bx", "By", "Bz")):
+            for s, name in enumerate(("I", "Q", "U", "V")):
+                ax = axes[component, s]
+                values = response[component, position, ::-1, s, :, ray, 0] * conversion
+                limit = np.max(np.abs(values))
+                if limit == 0:
+                    limit = 1e-30
+                image = ax.pcolormesh(wavelength_edges, height_edges, values, cmap="RdBu_r",
+                                      vmin=-limit, vmax=limit, shading="flat")
+                ax.axhline(height_km[depth], color="black", linestyle="--", linewidth=0.8)
+                ax.set_title(f"d{name}/d{label}")
+                ax.set_xlabel("Wavelength [nm]")
+                ax.set_ylabel("Output height [km]")
+                if height_limits is not None:
+                    ax.set_ylim(*height_limits)
+                format_spectral_axis(ax)
+                fig.colorbar(image, ax=ax, label=r"W m$^{-2}$ nm$^{-1}$ sr$^{-1}$ G$^{-1}$")
+        fig.suptitle(f"Fixed-J, fixed-population propagation RF; perturbation index {depth}, "
+                     f"height={height_km[depth]:g} km, mu={mu[ray]:g}"
+                     "\nDashed line: perturbed node; each color scale is independent")
+        path = os.path.join(outdir, f"rf_propagation_map_depth{depth}.png")
+        fig.savefig(path, dpi=150)
+        plt.close(fig)
+        print(f"Saved {path}")
+
+
 def plot_spectra(wavelength, nu, stokes, mu, line, delta_lambda_ref, outdir, continuum,
                  solver="sc", field_label="", B=None, spectral_axis="both"):
     """Plot top-boundary I and Q/I, U/I, V/I against physical spectral coordinates."""
@@ -308,6 +514,20 @@ def main():
     parser.add_argument("--n-chi", type=int, default=8, help="unresolved-field azimuth quadrature")
     parser.add_argument("--mass", type=float, default=87.62, help="atomic mass in amu")
     parser.add_argument("--gamma-deg", type=float, default=90.0)
+    parser.add_argument("--rf-depth", nargs="+", metavar="INDEX",
+                        help="zero-based perturbation nodes, or 'all' for every node (requires --solver delo)")
+    parser.add_argument("--rf-step", type=float, default=0.01, metavar="GAUSS",
+                        help="centered magnetic finite-difference step [G] (default: 0.01)")
+    parser.add_argument("--rf-npz-parameters", action="store_true",
+                        help="include B and step in the NPZ filename; refuse to overwrite it")
+    parser.add_argument("--rf-emergent-only", action="store_true",
+                        help="store only the emergent RF, rather than RFs at every output depth")
+    parser.add_argument("--rf-maps-only", action="store_true",
+                        help="skip the per-node propagation and spectral RF plots")
+    parser.add_argument("--rf-propagation-maps", action="store_true",
+                        help="also plot wavelength versus output-height maps for selected perturbation nodes")
+    parser.add_argument("--rf-output-height-range-km", type=float, nargs=2, metavar=("MIN", "MAX"),
+                        help="zoom propagation maps to this output-height range in km; color scales use all heights")
     opacity_group = parser.add_mutually_exclusive_group()
     opacity_group.add_argument("--continuum", dest="continuum", action="store_true",
                                help="include continuum inferred from log_tau_line (default)")
@@ -315,8 +535,34 @@ def main():
                                help="omit the inferred continuum")
     parser.set_defaults(continuum=True)
     args = parser.parse_args()
+    if args.rf_depth is not None and args.solver != "delo":
+        parser.error("--rf-depth requires --solver delo")
+    if args.rf_depth is None and (args.rf_emergent_only or args.rf_maps_only
+                                  or args.rf_propagation_maps or args.rf_npz_parameters):
+        parser.error("RF plot and storage options require --rf-depth")
+    if args.rf_emergent_only and args.rf_propagation_maps:
+        parser.error("--rf-propagation-maps requires all output depths; omit --rf-emergent-only")
+    if args.rf_output_height_range_km is not None and not args.rf_propagation_maps:
+        parser.error("--rf-output-height-range-km requires --rf-propagation-maps")
+    npz_filename = "magnetic_response.npz"
+    if args.rf_npz_parameters:
+        if not np.all(np.isfinite(args.b_field)):
+            parser.error("--b-field must contain finite values")
+        if not np.isfinite(args.rf_step) or args.rf_step <= 0:
+            parser.error("--rf-step must be finite and positive in gauss")
+        npz_filename = f"magnetic_response{rf_parameter_suffix(args.b_field, args.rf_step)}.npz"
+        if os.path.lexists(os.path.join(args.outdir, npz_filename)):
+            parser.error(f"NPZ output already exists: {os.path.join(args.outdir, npz_filename)}")
 
     col, header = read_model(resolve_model(args.model))
+    if args.rf_depth is not None:
+        if args.rf_depth == ["all"]:
+            args.rf_depth = list(range(len(col["height_km"])))
+        else:
+            try:
+                args.rf_depth = [int(index) for index in args.rf_depth]
+            except ValueError:
+                parser.error("--rf-depth must be a list of integer indices or 'all' alone")
     line, v_turb = model_parameters(col, header, args.mass)
     wavelength, width = wavelength_grid(
         line, line.doppler_width(col["T_K"], v_turb), args.n_lambda, args.extent, args.lambda_range_nm)
@@ -341,6 +587,32 @@ def main():
                    f"D2={args.d2:g} s^-1")
     plot_spectra(wavelength, nu, stokes, mu, line, width, args.outdir, args.continuum,
                  args.solver, field_label=field_label, B=args.b_field, spectral_axis=args.spectral_axis)
+    if args.rf_depth is not None:
+        baseline, response = magnetic_response(
+            col, line, v_turb, wavelength, mu, args.rf_depth, step=args.rf_step,
+            v_z=args.v_z * 1e5, continuum=args.continuum, gamma=np.deg2rad(args.gamma_deg),
+            B=args.b_field, B_unres=args.b_unres, D2=args.d2,
+            n_theta=args.n_theta, n_chi=args.n_chi, emergent_only=args.rf_emergent_only)
+        path = os.path.join(args.outdir, npz_filename)
+        with open(path, "xb" if args.rf_npz_parameters else "wb") as output:
+            np.savez_compressed(output, response=response, stokes=baseline, depth_indices=args.rf_depth,
+                                height_km=col["height_km"], wavelength_cm=wavelength, mu=mu,
+                                output_depth_indices=(np.array([0]) if args.rf_emergent_only
+                                                      else np.arange(len(col["height_km"]))),
+                                field_gauss=args.b_field, step_gauss=args.rf_step,
+                                b_unres_gauss=args.b_unres, D2_per_s=args.d2,
+                                gamma_deg=args.gamma_deg, v_z_km_s=args.v_z,
+                                continuum=args.continuum, n_theta=args.n_theta, n_chi=args.n_chi,
+                                model_file=resolve_model(args.model))
+        print(f"Saved {path}; RF shape {response.shape} [Bx,By,Bz; input depth; output depth; IQUV; wavelength; mu; phi]")
+        plot_magnetic_response_maps(response, args.rf_depth, col["height_km"], wavelength, mu,
+                                    args.outdir, B=args.b_field, step=args.rf_step)
+        if args.rf_propagation_maps:
+            plot_magnetic_propagation_maps(response, args.rf_depth, col["height_km"], wavelength, mu,
+                                           args.outdir, height_limits=args.rf_output_height_range_km)
+        if not args.rf_maps_only:
+            plot_magnetic_response(response, args.rf_depth, col["height_km"], wavelength, mu, line,
+                                   args.outdir, emergent_only=args.rf_emergent_only)
 
 
 if __name__ == "__main__":
