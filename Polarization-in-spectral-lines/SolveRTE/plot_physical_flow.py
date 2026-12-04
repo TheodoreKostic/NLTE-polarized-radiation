@@ -31,6 +31,8 @@ remain fixed with B.
 The rank-2 population emissivity no longer uses a thermal stimulated factor,
 including at B = 0. Zeeman changes to the profile-weighted pumping are neglected.
 --b-field BX BY BZ sets a constant Cartesian field in gauss, with z outward;
+--b-spherical B THETA CHI uses strength in gauss and angles in degrees:
+theta is measured from +z and chi from +x towards +y.
 --b-unres sets the strength of an isotropic, microstructured component added to
 that field. --d2 sets the elastic depolarization rate in s^-1 (default zero);
 Q_elast is a broadening rate and is not used as D2. Nonzero fields require DELO.
@@ -46,6 +48,8 @@ velocity does not update the prescribed JKQ or inferred static continuum.
 With --rf-depth, centered full-DELO differences show how a perturbation of
 each Cartesian B component at selected depth nodes affects Stokes at every
 depth. The populations, radiation tensors, continuum and boundaries stay fixed.
+With --b-spherical, RFs instead use strength, inclination and azimuth; angular
+derivatives are per degree. Supplied angles define paths at coordinate singularities.
 """
 import argparse
 import os
@@ -217,15 +221,26 @@ def physical_flow(col, line, v_turb, wavelength, mu, v_z=0.0, continuum=True, ga
     return nu, x, source, tau, stokes
 
 
+def spherical_field_cartesian(spherical):
+    """Convert [B in G, theta in degrees, chi in degrees] to Cartesian gauss."""
+    strength, theta, chi = np.moveaxis(np.asarray(spherical, dtype=float), -1, 0)
+    theta, chi = np.deg2rad(theta), np.deg2rad(chi)
+    horizontal = strength * np.sin(theta)
+    horizontal = np.where(np.remainder(theta, np.pi) == 0, 0.0, horizontal)
+    return np.stack((horizontal * np.cos(chi), horizontal * np.sin(chi),
+                     strength * np.cos(theta)), axis=-1)
+
+
 def magnetic_response(col, line, v_turb, wavelength, mu, depth_indices, step=0.01,
                       v_z=0.0, continuum=True, gamma=0.0, B=None, B_unres=0.0,
-                      D2=0.0, n_theta=8, n_chi=8, emergent_only=False):
-    """Centered full-DELO response to a field perturbation at individual depth nodes.
+                      D2=0.0, n_theta=8, n_chi=8, emergent_only=False,
+                      spherical=None, angle_step=1.0):
+    """Full-DELO response to a field perturbation at individual depth nodes.
 
     Returns (baseline, response). The baseline Stokes field has shape
     [output_depth, 4, wavelength, mu, 1]; response has shape
     [field_component, perturbation_depth, output_depth, 4, wavelength, mu, 1],
-    in Stokes units per gauss. Field components are ordered Bx, By, Bz and
+    in Stokes units per gauss for Cartesian components Bx, By, Bz;
     perturbation depths follow depth_indices. Each response is the derivative
     with respect to the nodal field value in the discretized model, not an
     integral kernel per unit length. With emergent_only=True, only output
@@ -235,7 +250,13 @@ def magnetic_response(col, line, v_turb, wavelength, mu, depth_indices, step=0.0
     conditions are fixed. The line emission and all seven propagation
     coefficients, including their effect on optical depth, are recomputed by
     physical_flow for each perturbation. Test step-size convergence; very
-    small steps can amplify floating-point noise. Storage scales with both
+    small steps can amplify floating-point noise. With spherical=[B, theta, chi]
+    (or [depth, 3]), angles and angle_step are in degrees and the response axis
+    is [B, theta, chi], per G or degree. The supplied angles define directional
+    paths at zero field and poles. Strength uses a second-order forward
+    difference when B < step; otherwise differences are centered. Inclination
+    follows a smooth signed-angle path through poles. Do not supply both B and
+    spherical. Storage scales with both
     the number of selected perturbation depths and all output depths.
     """
     if not np.isfinite(step) or step <= 0:
@@ -247,27 +268,52 @@ def magnetic_response(col, line, v_turb, wavelength, mu, depth_indices, step=0.0
             or np.any(indices < 0) or np.any(indices >= n)
             or np.unique(indices).size != indices.size):
         raise ValueError(f"depth_indices must be distinct integers in [0, {n})")
-    field = np.zeros((n, 3)) if B is None else np.asarray(B, dtype=float)
+    if spherical is not None and B is not None:
+        raise ValueError("specify either B or spherical, not both")
+    if spherical is not None and (not np.isfinite(angle_step) or angle_step <= 0):
+        raise ValueError("angle_step must be finite and positive in degrees")
+    field = (np.asarray(spherical, dtype=float) if spherical is not None
+             else np.zeros((n, 3)) if B is None else np.asarray(B, dtype=float))
     if field.shape == (3,):
         field = np.broadcast_to(field, (n, 3))
     if field.shape != (n, 3) or not np.all(np.isfinite(field)):
-        raise ValueError(f"B must be finite with shape (3,) or ({n}, 3)")
+        raise ValueError(f"field must be finite with shape (3,) or ({n}, 3)")
+    if spherical is not None and (np.any(field[:, 0] < 0)
+                                  or np.any((field[:, 1] < 0) | (field[:, 1] > 180))):
+        raise ValueError("spherical strength must be nonnegative and theta in [0, 180] degrees")
     field = field.copy()
+    cartesian = spherical_field_cartesian(field) if spherical is not None else field
     options = dict(v_z=v_z, continuum=continuum, gamma=gamma, solver="delo",
                    B_unres=B_unres, D2=D2, n_theta=n_theta, n_chi=n_chi)
-    baseline = physical_flow(col, line, v_turb, wavelength, mu, B=field, **options)[-1]
+    baseline = physical_flow(col, line, v_turb, wavelength, mu, B=cartesian, **options)[-1]
     output_depths = 1 if emergent_only else len(baseline)
     response = np.empty((3, len(indices), output_depths) + baseline.shape[1:])
     for component in range(3):
         for position, depth in enumerate(indices):
+            delta = angle_step if spherical is not None and component > 0 else step
             plus, minus = field.copy(), field.copy()
-            plus[depth, component] += step
-            minus[depth, component] -= step
-            if plus[depth, component] == minus[depth, component]:
-                raise ValueError("step is too small to perturb the specified field")
-            forward = physical_flow(col, line, v_turb, wavelength, mu, B=plus, **options)[-1]
-            backward = physical_flow(col, line, v_turb, wavelength, mu, B=minus, **options)[-1]
-            response[component, position] = (forward[:output_depths] - backward[:output_depths]) / (2 * step)
+            plus[depth, component] += delta
+            minus[depth, component] -= delta
+            forward_only = spherical is not None and component == 0 and field[depth, 0] < delta
+            if (not np.isfinite(plus[depth, component])
+                    or plus[depth, component] == field[depth, component]
+                    or (not forward_only and (not np.isfinite(minus[depth, component])
+                                              or minus[depth, component] == field[depth, component]))):
+                raise ValueError("step cannot be represented at the specified field value")
+            forward_field = spherical_field_cartesian(plus) if spherical is not None else plus
+            forward = physical_flow(col, line, v_turb, wavelength, mu, B=forward_field, **options)[-1]
+            if forward_only:
+                plus[depth, component] += delta
+                if plus[depth, component] == field[depth, component] + delta or not np.isfinite(plus[depth, component]):
+                    raise ValueError("strength step cannot be represented")
+                second = physical_flow(col, line, v_turb, wavelength, mu,
+                                       B=spherical_field_cartesian(plus), **options)[-1]
+                derivative = (-3 * baseline + 4 * forward - second) / (2 * delta)
+            else:
+                backward_field = spherical_field_cartesian(minus) if spherical is not None else minus
+                backward = physical_flow(col, line, v_turb, wavelength, mu, B=backward_field, **options)[-1]
+                derivative = (forward - backward) / (2 * delta)
+            response[component, position] = derivative[:output_depths]
     if not np.all(np.isfinite(response)):
         raise ValueError("magnetic response contains non-finite values")
     return baseline, response
@@ -296,13 +342,25 @@ def response_per_km(response, depth_indices, height_km):
     return response / weights[indices].reshape(shape)
 
 
+def spherical_rf_description(spherical):
+    """Describe the supplied coordinate path, including singular directions."""
+    strength, theta, chi = spherical
+    result = f"Spherical B, theta, chi = ({strength:g}, {theta:g}, {chi:g}) [G, deg, deg]"
+    if strength == 0:
+        result += "; B RF follows supplied direction (B=0)"
+    elif theta == 0 or theta == 180:
+        result += "; theta RF follows supplied chi (pole)"
+    return result
+
+
 def plot_magnetic_response(response, depth_indices, height_km, wavelength, mu, line, outdir,
-                           emergent_only=False, per_km=False):
+                           emergent_only=False, per_km=False, spherical=None):
     """Plot depth propagation at line center and emergent spectral RF for one representative ray."""
     os.makedirs(outdir, exist_ok=True)
     ray = int(np.argmin(np.abs(np.asarray(mu) - 0.5)))
     center = int(np.argmin(np.abs(np.asarray(wavelength) - line.lambda0)))
-    components, stokes = ("Bx", "By", "Bz"), ("I", "Q", "U", "V")
+    components = ("B", "theta_B", "chi_B") if spherical is not None else ("Bx", "By", "Bz")
+    stokes = ("I", "Q", "U", "V")
     for position, depth in enumerate(depth_indices):
         for kind in (("emergent",) if emergent_only else ("depth", "emergent")):
             fig, axes = plt.subplots(3, 4, figsize=(18, 9), constrained_layout=True)
@@ -324,16 +382,20 @@ def plot_magnetic_response(response, depth_indices, height_km, wavelength, mu, l
                     if kind == "emergent":
                         format_spectral_axis(ax)
                     unit = "nm" if kind == "emergent" else "Hz"
-                    ax.set_ylabel(f"d{name}/d{label} [SI per {unit} per G"
+                    parameter_unit = "degree" if spherical is not None and component > 0 else "G"
+                    ax.set_ylabel(f"d{name}/d{label} [SI per {unit} per {parameter_unit}"
                                   + (" per km]" if per_km else "]"))
                     ax.grid(alpha=0.3)
             detail = (f"line-center wavelength={wavelength[center] * 1e7:.6f} nm"
                       if kind == "depth" else "emergent at top grid point")
             fig.suptitle(f"Fixed-J, fixed-population RF; perturbation index {depth}, "
-                         f"height={height_km[depth]:g} km, mu={mu[ray]:g}; {detail}")
+                         f"height={height_km[depth]:g} km, mu={mu[ray]:g}; {detail}"
+                         + (f"\n{spherical_rf_description(spherical)}"
+                            if spherical is not None else ""))
             suffix = "propagation" if kind == "depth" else "emergent"
             normalization_suffix = "_per_km" if per_km else ""
-            path = os.path.join(outdir, f"rf_{suffix}_depth{depth}{normalization_suffix}.png")
+            prefix = "rf_spherical" if spherical is not None else "rf"
+            path = os.path.join(outdir, f"{prefix}_{suffix}_depth{depth}{normalization_suffix}.png")
             fig.savefig(path, dpi=150)
             plt.close(fig)
             print(f"Saved {path}")
@@ -360,8 +422,14 @@ def rf_parameter_suffix(B, step):
     return f"_Bx_{bx}_By_{by}_Bz_{bz}_step_{float(step)}"
 
 
+def spherical_rf_parameter_suffix(spherical, step, angle_step):
+    strength, theta, chi = (str(float(value)) for value in spherical)
+    return (f"_B_{strength}_theta_{theta}_chi_{chi}_step_{float(step)}"
+            f"_angle_step_{float(angle_step)}")
+
+
 def plot_magnetic_response_maps(response, depth_indices, height_km, wavelength, mu, outdir, B, step,
-                                per_km=False):
+                                per_km=False, spherical=None, angle_step=1.0):
     """Plot emergent RFs; blank rows are uncomputed nodes."""
     height_km = np.asarray(height_km)
     wavelength = np.asarray(wavelength)
@@ -378,7 +446,8 @@ def plot_magnetic_response_maps(response, depth_indices, height_km, wavelength, 
     os.makedirs(outdir, exist_ok=True)
     cmap = plt.get_cmap("RdBu_r").copy()
     cmap.set_bad("0.7")
-    for component, label in enumerate(("Bx", "By", "Bz")):
+    components = ("B", "theta_B", "chi_B") if spherical is not None else ("Bx", "By", "Bz")
+    for component, label in enumerate(components):
         fig, axes = plt.subplots(1, 4, figsize=(18, 5), constrained_layout=True)
         for s, name in enumerate(("I", "Q", "U", "V")):
             values = np.full((len(height_km), len(wavelength)), np.nan)
@@ -394,12 +463,20 @@ def plot_magnetic_response_maps(response, depth_indices, height_km, wavelength, 
             ax.set_xlabel("Wavelength [nm]")
             ax.set_ylabel("Height [km]")
             format_spectral_axis(ax)
-            units = r"W m$^{-2}$ nm$^{-1}$ sr$^{-1}$ G$^{-1}$"
+            parameter_unit = r"deg$^{-1}$" if spherical is not None and component > 0 else r"G$^{-1}$"
+            units = r"W m$^{-2}$ nm$^{-1}$ sr$^{-1}$ " + parameter_unit
             fig.colorbar(image, ax=ax, label=units + (r" km$^{-1}$" if per_km else ""))
-        fig.suptitle(f"Emergent fixed-J, fixed-population RF to {label}; mu={mu[ray]:g}"
-                     f"\nB=({', '.join(field_values)}) G; finite-difference step={step_value} G")
+        if spherical is None:
+            detail = f"B=({', '.join(field_values)}) G; finite-difference step={step_value} G"
+            suffix = rf_parameter_suffix(field, step)
+        else:
+            detail = (f"{spherical_rf_description(spherical)}; "
+                      f"steps={step:g} G, {angle_step:g} deg")
+            suffix = spherical_rf_parameter_suffix(spherical, step, angle_step)
+        fig.suptitle(f"Emergent fixed-J, fixed-population RF to {label}; mu={mu[ray]:g}\n{detail}")
         normalization_suffix = "_per_km" if per_km else ""
-        path = os.path.join(outdir, f"rf_map_{label}{rf_parameter_suffix(field, step)}"
+        prefix = "rf_spherical" if spherical is not None else "rf"
+        path = os.path.join(outdir, f"{prefix}_map_{label}{suffix}"
                                     f"{normalization_suffix}.png")
         fig.savefig(path, dpi=150)
         plt.close(fig)
@@ -407,7 +484,7 @@ def plot_magnetic_response_maps(response, depth_indices, height_km, wavelength, 
 
 
 def plot_magnetic_propagation_maps(response, depth_indices, height_km, wavelength, mu, outdir,
-                                   height_limits=None, per_km=False):
+                                   height_limits=None, per_km=False, spherical=None):
     """Plot wavelength versus output-height RFs for each fixed perturbation node."""
     height_km = np.asarray(height_km)
     wavelength = np.asarray(wavelength)
@@ -423,7 +500,8 @@ def plot_magnetic_propagation_maps(response, depth_indices, height_km, wavelengt
     os.makedirs(outdir, exist_ok=True)
     for position, depth in enumerate(depth_indices):
         fig, axes = plt.subplots(3, 4, figsize=(20, 13), constrained_layout=True)
-        for component, label in enumerate(("Bx", "By", "Bz")):
+        components = ("B", "theta_B", "chi_B") if spherical is not None else ("Bx", "By", "Bz")
+        for component, label in enumerate(components):
             for s, name in enumerate(("I", "Q", "U", "V")):
                 ax = axes[component, s]
                 values = response[component, position, ::-1, s, :, ray, 0] * conversion
@@ -439,13 +517,17 @@ def plot_magnetic_propagation_maps(response, depth_indices, height_km, wavelengt
                 if height_limits is not None:
                     ax.set_ylim(*height_limits)
                 format_spectral_axis(ax)
-                units = r"W m$^{-2}$ nm$^{-1}$ sr$^{-1}$ G$^{-1}$"
+                parameter_unit = r"deg$^{-1}$" if spherical is not None and component > 0 else r"G$^{-1}$"
+                units = r"W m$^{-2}$ nm$^{-1}$ sr$^{-1}$ " + parameter_unit
                 fig.colorbar(image, ax=ax, label=units + (r" km$^{-1}$" if per_km else ""))
         fig.suptitle(f"Fixed-J, fixed-population propagation RF; perturbation index {depth}, "
                      f"height={height_km[depth]:g} km, mu={mu[ray]:g}"
-                     "\nDashed line: perturbed node; each color scale is independent")
+                     "\nDashed line: perturbed node; each color scale is independent"
+                     + (f"\n{spherical_rf_description(spherical)}"
+                        if spherical is not None else ""))
         normalization_suffix = "_per_km" if per_km else ""
-        path = os.path.join(outdir, f"rf_propagation_map_depth{depth}{normalization_suffix}.png")
+        prefix = "rf_spherical" if spherical is not None else "rf"
+        path = os.path.join(outdir, f"{prefix}_propagation_map_depth{depth}{normalization_suffix}.png")
         fig.savefig(path, dpi=150)
         plt.close(fig)
         print(f"Saved {path}")
@@ -535,8 +617,11 @@ def main():
                         help="sc: uncoupled scalar formal solution; delo: polarized DELO-linear")
     parser.add_argument("--spectral-axis", choices=("frequency", "wavelength", "both"), default="both",
                         help="spectral plot x-axis: absolute frequency, wavelength, or both (default)")
-    parser.add_argument("--b-field", type=float, nargs=3, metavar=("BX", "BY", "BZ"),
-                        default=(0., 0., 0.), help="constant Cartesian magnetic field in gauss")
+    field_group = parser.add_mutually_exclusive_group()
+    field_group.add_argument("--b-field", type=float, nargs=3, metavar=("BX", "BY", "BZ"),
+                             default=None, help="constant Cartesian magnetic field in gauss")
+    field_group.add_argument("--b-spherical", type=float, nargs=3, metavar=("B", "THETA", "CHI"),
+                             help="field strength [G], inclination and azimuth [degrees]; selects spherical RFs")
     parser.add_argument("--b-unres", type=float, default=0.,
                         help="strength in gauss of isotropic unresolved component")
     parser.add_argument("--d2", type=float, default=0.,
@@ -549,6 +634,8 @@ def main():
                         help="zero-based perturbation nodes, or 'all' for every node (requires --solver delo)")
     parser.add_argument("--rf-step", type=float, default=0.01, metavar="GAUSS",
                         help="centered magnetic finite-difference step [G] (default: 0.01)")
+    parser.add_argument("--rf-angle-step", type=float, default=None, metavar="DEGREES",
+                        help="spherical angular finite-difference step [degrees] (default: 1)")
     parser.add_argument("--rf-npz-parameters", action="store_true",
                         help="include B and step in the NPZ filename; refuse to overwrite it")
     parser.add_argument("--rf-per-km", action="store_true",
@@ -568,6 +655,20 @@ def main():
                                help="omit the inferred continuum")
     parser.set_defaults(continuum=True)
     args = parser.parse_args()
+    spherical = args.b_spherical
+    if spherical is not None:
+        if (not np.all(np.isfinite(spherical)) or spherical[0] < 0
+                or not 0 <= spherical[1] <= 180):
+            parser.error("--b-spherical requires finite values, B >= 0 and theta in [0, 180] degrees")
+        args.b_field = spherical_field_cartesian(spherical)
+    elif args.b_field is None:
+        args.b_field = (0., 0., 0.)
+    if args.rf_angle_step is not None and (spherical is None or args.rf_depth is None):
+        parser.error("--rf-angle-step requires --b-spherical and --rf-depth")
+    angle_step = 1.0 if args.rf_angle_step is None else args.rf_angle_step
+    if spherical is not None and args.rf_depth is not None and (
+            not np.isfinite(angle_step) or angle_step <= 0):
+        parser.error("--rf-angle-step must be finite and positive")
     if args.rf_depth is not None and args.solver != "delo":
         parser.error("--rf-depth requires --solver delo")
     if args.rf_depth is None and (args.rf_emergent_only or args.rf_maps_only
@@ -578,13 +679,16 @@ def main():
     if args.rf_output_height_range_km is not None and not args.rf_propagation_maps:
         parser.error("--rf-output-height-range-km requires --rf-propagation-maps")
     normalization_suffix = "_per_km" if args.rf_per_km else ""
-    npz_filename = f"magnetic_response{normalization_suffix}.npz"
+    npz_prefix = "magnetic_response_spherical" if spherical is not None else "magnetic_response"
+    npz_filename = f"{npz_prefix}{normalization_suffix}.npz"
     if args.rf_npz_parameters:
         if not np.all(np.isfinite(args.b_field)):
             parser.error("--b-field must contain finite values")
         if not np.isfinite(args.rf_step) or args.rf_step <= 0:
             parser.error("--rf-step must be finite and positive in gauss")
-        npz_filename = (f"magnetic_response{rf_parameter_suffix(args.b_field, args.rf_step)}"
+        suffix = (spherical_rf_parameter_suffix(spherical, args.rf_step, angle_step)
+                  if spherical is not None else rf_parameter_suffix(args.b_field, args.rf_step))
+        npz_filename = (f"{npz_prefix}{suffix}"
                         f"{normalization_suffix}.npz")
         if os.path.lexists(os.path.join(args.outdir, npz_filename)):
             parser.error(f"NPZ output already exists: {os.path.join(args.outdir, npz_filename)}")
@@ -626,8 +730,10 @@ def main():
         baseline, response = magnetic_response(
             col, line, v_turb, wavelength, mu, args.rf_depth, step=args.rf_step,
             v_z=args.v_z * 1e5, continuum=args.continuum, gamma=np.deg2rad(args.gamma_deg),
-            B=args.b_field, B_unres=args.b_unres, D2=args.d2,
-            n_theta=args.n_theta, n_chi=args.n_chi, emergent_only=args.rf_emergent_only)
+            B_unres=args.b_unres, D2=args.d2,
+            n_theta=args.n_theta, n_chi=args.n_chi, emergent_only=args.rf_emergent_only,
+            B=None if spherical is not None else args.b_field,
+            spherical=spherical, angle_step=angle_step)
         if args.rf_per_km:
             response = response_per_km(response, args.rf_depth, col["height_km"])
         path = os.path.join(args.outdir, npz_filename)
@@ -641,17 +747,29 @@ def main():
                                 gamma_deg=args.gamma_deg, v_z_km_s=args.v_z,
                                 continuum=args.continuum, n_theta=args.n_theta, n_chi=args.n_chi,
                                 response_normalization="per_km" if args.rf_per_km else "nodal",
+                                response_coordinates="spherical" if spherical is not None else "cartesian",
+                                response_parameters=(["B", "theta_B", "chi_B"] if spherical is not None
+                                                     else ["Bx", "By", "Bz"]),
+                                response_parameter_units=(["G", "degree", "degree"] if spherical is not None
+                                                          else ["G", "G", "G"]),
+                                **({"field_spherical": spherical, "angle_step_deg": angle_step}
+                                   if spherical is not None else {}),
                                 model_file=resolve_model(args.model))
-        print(f"Saved {path}; RF shape {response.shape} [Bx,By,Bz; input depth; output depth; IQUV; wavelength; mu; phi]")
+        components = "B,theta_B,chi_B" if spherical is not None else "Bx,By,Bz"
+        print(f"Saved {path}; RF shape {response.shape} [{components}; input depth; output depth; IQUV; wavelength; mu; phi]")
+        plot_options = ({"spherical": spherical} if spherical is not None else {})
         plot_magnetic_response_maps(response, args.rf_depth, col["height_km"], wavelength, mu,
-                                    args.outdir, B=args.b_field, step=args.rf_step, per_km=args.rf_per_km)
+                                    args.outdir, B=args.b_field, step=args.rf_step, per_km=args.rf_per_km,
+                                    **({"spherical": spherical, "angle_step": angle_step}
+                                       if spherical is not None else {}))
         if args.rf_propagation_maps:
             plot_magnetic_propagation_maps(response, args.rf_depth, col["height_km"], wavelength, mu,
                                            args.outdir, height_limits=args.rf_output_height_range_km,
-                                           per_km=args.rf_per_km)
+                                           per_km=args.rf_per_km, **plot_options)
         if not args.rf_maps_only:
             plot_magnetic_response(response, args.rf_depth, col["height_km"], wavelength, mu, line,
-                                   args.outdir, emergent_only=args.rf_emergent_only, per_km=args.rf_per_km)
+                                   args.outdir, emergent_only=args.rf_emergent_only, per_km=args.rf_per_km,
+                                   **plot_options)
 
 
 if __name__ == "__main__":

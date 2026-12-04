@@ -14,7 +14,7 @@ from plot_model_file import (
 from plot_physical_flow import (continuum_from_line_center, magnetic_response, model_parameters,
                                 physical_flow, plot_magnetic_propagation_maps, plot_magnetic_response,
                                 plot_magnetic_response_maps, response_per_km,
-                                plot_spectra, wavelength_grid)
+                                plot_spectra, spherical_field_cartesian, wavelength_grid)
 
 
 class PhysicalFlowTests(unittest.TestCase):
@@ -215,6 +215,57 @@ class PhysicalFlowTests(unittest.TestCase):
             self.assertGreater(np.max(np.abs(rf[:, :, 0])), 0.)
             np.testing.assert_array_equal(rf[:, :, -1], 0.)
             self.assertTrue(np.all(np.isfinite(baseline)))
+
+    def test_spherical_response_matches_cartesian_chain_rule(self):
+        col = {key: value[::40] for key, value in self.col.items()}
+        args = (col, self.line, self.v_turb[::40], self.wavelength[::10], [0.5])
+        spherical = np.array([30., 55., -35.])
+        field = spherical_field_cartesian(spherical)
+        cart_base, cart = magnetic_response(*args, [1], step=0.01, B=field,
+                                             continuum=False, emergent_only=True)
+        sph_base, sph = magnetic_response(*args, [1], step=0.01, spherical=spherical,
+                                           angle_step=0.05, continuum=False, emergent_only=True)
+        np.testing.assert_allclose(sph_base, cart_base, rtol=1e-12, atol=1e-30)
+        theta, chi = np.deg2rad(spherical[1:])
+        jacobian = np.array([
+            [np.sin(theta) * np.cos(chi), np.sin(theta) * np.sin(chi), np.cos(theta)],
+            [spherical[0] * np.cos(theta) * np.cos(chi), spherical[0] * np.cos(theta) * np.sin(chi),
+             -spherical[0] * np.sin(theta)],
+            [-spherical[0] * np.sin(theta) * np.sin(chi), spherical[0] * np.sin(theta) * np.cos(chi), 0.],
+        ])
+        jacobian[1:] *= np.pi / 180
+        expected = np.einsum("ij,j...->i...", jacobian, cart)
+        for component in range(3):
+            scale = np.max(np.abs(expected[component]))
+            self.assertGreater(scale, 0.)
+            self.assertLess(np.max(np.abs(sph[component] - expected[component])) / scale, 0.002)
+
+    def test_spherical_singularities_and_strength_boundary(self):
+        col = {"height_km": np.array([2., 1., 0.])}
+        args = (col, None, None, None, None, [1])
+
+        def fake_flow(*args, B, **kwargs):
+            field = np.asarray(B)
+            value = field[:, 0] + 2 * field[:, 1] + 3 * field[:, 2] + field[:, 0]**2
+            return (value[:, None, None, None, None],)
+
+        with patch("plot_physical_flow.physical_flow", side_effect=fake_flow):
+            for strength in (0., 0.005):
+                _, rf = magnetic_response(*args, spherical=[strength, 90., 0.], step=0.01)
+                self.assertAlmostEqual(rf[0, 0, 1, 0, 0, 0, 0], 1 + 2 * strength)
+                if strength == 0:
+                    np.testing.assert_array_equal(rf[1:], 0.)
+            for theta in (0., 180.):
+                _, rf = magnetic_response(*args, spherical=[5., theta, 90.], angle_step=0.01)
+                self.assertAlmostEqual(rf[1, 0, 1, 0, 0, 0, 0],
+                                       10 * np.cos(np.deg2rad(theta)) * np.pi / 180, places=7)
+                np.testing.assert_array_equal(rf[2], 0.)
+            with self.assertRaisesRegex(ValueError, "theta"):
+                magnetic_response(*args, spherical=[1., 181., 0.])
+            with self.assertRaisesRegex(ValueError, "either"):
+                magnetic_response(*args, B=[0., 0., 1.], spherical=[1., 0., 0.])
+            with self.assertRaisesRegex(ValueError, "angle_step"):
+                magnetic_response(*args, spherical=[1., 0., 0.], angle_step=0.)
 
     def test_magnetic_response_validation_and_plots(self):
         col = {key: value[::40] for key, value in self.col.items()}
@@ -465,6 +516,54 @@ class PhysicalFlowTests(unittest.TestCase):
                 np.testing.assert_array_equal(density["stokes"], nodal["stokes"])
             self.assertTrue(os.path.isfile(os.path.join(
                 folder, "rf_map_Bx_Bx_40.0_By_25.0_Bz_30.0_step_0.02_per_km.png")))
+
+    def test_spherical_cli_outputs_and_units(self):
+        import os
+        import subprocess
+        import sys
+
+        script = os.path.join(os.path.dirname(__file__), "plot_physical_flow.py")
+        with tempfile.TemporaryDirectory() as folder:
+            subprocess.run(
+                [sys.executable, script, "--solver", "delo", "--n-lambda", "5", "--mu", "0.5",
+                 "--b-spherical", "10", "45", "-90", "--rf-depth", "20",
+                 "--rf-step", "0.2", "--rf-angle-step", "2", "--rf-emergent-only",
+                 "--rf-per-km", "--rf-npz-parameters", "--outdir", folder],
+                check=True, capture_output=True, text=True,
+                env={**os.environ, "MPLBACKEND": "Agg", "PYTHONDONTWRITEBYTECODE": "1"},
+            )
+            suffix = "_B_10.0_theta_45.0_chi_-90.0_step_0.2_angle_step_2.0_per_km"
+            with np.load(os.path.join(folder, "magnetic_response_spherical" + suffix + ".npz")) as data:
+                self.assertEqual(data["response_coordinates"], "spherical")
+                np.testing.assert_array_equal(data["response_parameters"], ["B", "theta_B", "chi_B"])
+                np.testing.assert_array_equal(data["response_parameter_units"], ["G", "degree", "degree"])
+                np.testing.assert_array_equal(data["field_spherical"], [10., 45., -90.])
+                np.testing.assert_allclose(data["field_gauss"], spherical_field_cartesian([10., 45., -90.]))
+                self.assertEqual(data["angle_step_deg"], 2.)
+                self.assertEqual(data["response"].shape, (3, 1, 1, 4, 5, 1, 1))
+                self.assertTrue(np.all(np.isfinite(data["response"])))
+            for label in ("B", "theta_B", "chi_B"):
+                self.assertTrue(os.path.isfile(os.path.join(folder, f"rf_spherical_map_{label}{suffix}.png")))
+            self.assertTrue(os.path.isfile(os.path.join(folder, "rf_spherical_emergent_depth20_per_km.png")))
+
+    def test_spherical_plot_angular_units(self):
+        wavelength = self.wavelength[::10]
+        response = np.ones((3, 1, 1, 4, len(wavelength), 1, 1))
+        outputs = []
+
+        def capture(fig, path, *args, **kwargs):
+            outputs.append((str(path), [ax.get_ylabel() for ax in fig.axes]))
+
+        with tempfile.TemporaryDirectory() as folder, patch("matplotlib.figure.Figure.savefig", capture):
+            plot_magnetic_response_maps(response, [1], [100., 50., 0.], wavelength, [0.5], folder,
+                                        B=[0., 0., 5.], step=0.1, spherical=[5., 0., 90.],
+                                        angle_step=1.)
+            plot_magnetic_response(response, [1], [100., 50., 0.], wavelength, [0.5],
+                                   self.line, folder, emergent_only=True, spherical=[5., 0., 90.])
+        self.assertIn(r"G$^{-1}$", outputs[0][1][-1])
+        self.assertIn(r"deg$^{-1}$", outputs[1][1][-1])
+        self.assertIn(r"deg$^{-1}$", outputs[2][1][-1])
+        self.assertTrue(any("per degree" in label for label in outputs[3][1]))
 
     def test_parameterized_npz_names_and_refuses_existing_file(self):
         import io
