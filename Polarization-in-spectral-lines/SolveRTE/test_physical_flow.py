@@ -5,13 +5,15 @@ from unittest.mock import patch
 import numpy as np
 
 from atmosphere import C_LIGHT
+from formal_solver import solve_delo
 from grid_opacity import H_PLANCK, eta0, fill_grid, planck
 from line_profiles import voigt_function
 from plot_model_file import (
     DEFAULT_MODEL, build_grid, cumulative_tau, read_model,
     resolve_model, transfer,
 )
-from plot_physical_flow import (continuum_from_line_center, magnetic_response, model_parameters,
+from plot_physical_flow import (continuum_from_line_center, emergent_continuum_intensity,
+                                magnetic_response, model_parameters,
                                 physical_flow, plot_magnetic_propagation_maps, plot_magnetic_response,
                                 plot_magnetic_response_maps, response_per_km,
                                 plot_spectra, spherical_field_cartesian, wavelength_grid)
@@ -117,6 +119,36 @@ class PhysicalFlowTests(unittest.TestCase):
         col["log_tau_line"] = self.col["log_tau_line"] - 6.
         with self.assertRaisesRegex(ValueError, "negative or nonfinite continuum"):
             continuum_from_line_center(col, self.line, self.v_turb)
+
+    def test_continuum_only_intensity_with_transparent_layers(self):
+        col = {"height_km": np.array([100., 50., 0.]), "T_K": np.full(3, 5000.)}
+        wavelength = self.wavelength[::10]
+        expected = np.broadcast_to(planck(C_LIGHT / wavelength, 5000.)[:, None],
+                                   (len(wavelength), len(self.mu)))
+        for opacity in ([1e-6, 0., 1e-6], [0., 0., 0.]):
+            with patch("plot_physical_flow.continuum_from_line_center", return_value=np.array(opacity)):
+                intensity = emergent_continuum_intensity(col, self.line, None, wavelength, self.mu)
+                np.testing.assert_allclose(intensity, expected, rtol=1e-14)
+        with self.assertRaisesRegex(ValueError, "outward rays"):
+            emergent_continuum_intensity(col, self.line, None, wavelength, [-0.5])
+
+    def test_continuum_only_intensity_matches_delo(self):
+        wavelength = self.wavelength[::10]
+        opacity = np.array([1e-8, 2e-7, 1e-6])
+        col = {"height_km": np.array([100., 50., 0.]), "T_K": np.array([4200., 5000., 6000.])}
+        shape = (3, len(wavelength), len(self.mu), 1)
+        eta = np.zeros((shape[0], 7, *shape[1:]))
+        eta[:, 0] = opacity[:, None, None, None]
+        emis = np.zeros((shape[0], 4, *shape[1:]))
+        emis[:, 0] = opacity[:, None, None, None] * planck(
+            C_LIGHT / wavelength, col["T_K"][:, None])[:, :, None, None]
+        top = np.zeros((4, *shape[1:]))
+        bottom = top.copy()
+        bottom[0] = planck(C_LIGHT / wavelength, col["T_K"][-1])[:, None, None]
+        expected = solve_delo(emis, eta, col["height_km"] * 1e5, self.mu, top, bottom)[0, 0, :, :, 0]
+        with patch("plot_physical_flow.continuum_from_line_center", return_value=opacity):
+            actual = emergent_continuum_intensity(col, self.line, None, wavelength, self.mu)
+        np.testing.assert_allclose(actual, expected, rtol=2e-12)
 
     def test_delo_zero_field_matches_linear_scalar_transfer(self):
         nu, _, source, tau, scalar = physical_flow(
@@ -437,6 +469,90 @@ class PhysicalFlowTests(unittest.TestCase):
             self.assertTrue(offset)
             self.assertAlmostEqual(clim[0], -clim[1])
 
+    def test_normalized_maps_show_emergent_profiles_and_limit_height(self):
+        heights = np.array([1000., 500., 0.])
+        wavelength = self.wavelength[::10]
+        mu = np.array([0.9, 0.5])
+        continuum = np.array([[10., 2.], [10., 4.], [10., 5.], [10., 8.]])
+        baseline = np.full((3, 4, len(wavelength), 2, 1), 999.)
+        baseline[0, :, :, 1, 0] = np.arange(1, 5)[:, None] * continuum[:, 1]
+        response = np.zeros((3, 1, 3, 4, len(wavelength), 2, 1))
+        response[:, 0, :, :, :, 1, 0] = np.arange(1, 4)[:, None, None, None] * continuum[:, 1]
+        plots = []
+        spectra = []
+
+        def capture(fig, path, *args, **kwargs):
+            if "delo_continuum_wavelength" in str(path):
+                spectra.append(([[line.get_ydata().copy() for line in ax.lines] for ax in fig.axes],
+                                [ax.get_ylabel() for ax in fig.axes]))
+                return
+            rows = 3 if "propagation_map" in str(path) else 1
+            profile_axes = [fig.axes[i * (rows + 1)] for i in range(4)]
+            image = fig.axes[1]
+            plots.append((str(path), [[line.get_ydata().copy() for line in ax.lines] for ax in profile_axes],
+                          image.collections[0].get_array().copy(),
+                          image.get_ylim(), fig._suptitle.get_text(),
+                          [ax.get_ylabel() for ax in fig.axes],
+                          [ax.get_ylabel() for ax in profile_axes]))
+
+        with tempfile.TemporaryDirectory() as folder, patch("matplotlib.figure.Figure.savefig", capture):
+            plot_spectra(wavelength, self.line.nu0 - C_LIGHT / wavelength, baseline, mu, self.line,
+                         self.width, folder, continuum=True, solver="delo", spectral_axis="wavelength")
+            plot_magnetic_response_maps(response, [1], heights, wavelength, mu, folder,
+                                        B=[0, 0, 5], step=0.1,
+                                        continuum_intensity=continuum, baseline=baseline,
+                                        spherical=[5., 30., 0.], per_km=True)
+            plot_magnetic_propagation_maps(response, [1], heights, wavelength, mu, folder,
+                                           continuum_intensity=continuum, baseline=baseline,
+                                           height_limits=(100., 900.))
+            plot_magnetic_propagation_maps(response, [1], heights, wavelength, mu, folder,
+                                           baseline=baseline)
+            with self.assertRaisesRegex(ValueError, "continuum_intensity"):
+                plot_magnetic_response_maps(response, [1], heights, wavelength, mu, folder,
+                                            B=[0, 0, 5], step=0.1,
+                                            continuum_intensity=np.zeros_like(continuum))
+        self.assertEqual(len(plots), 5)
+        for path, profile, image, ylim, title, labels, profile_labels in plots:
+            for component in range(4):
+                for ray in range(2):
+                    np.testing.assert_allclose(profile[component][ray], spectra[0][0][component][ray])
+            self.assertEqual(profile_labels, spectra[0][1])
+            self.assertTrue(path.endswith("_profiles.png"))
+        for path, _, _, _, title, _, _ in plots[:4]:
+            self.assertTrue(path.endswith("_continuum_profiles.png"))
+            self.assertIn("continuum", title)
+        np.testing.assert_allclose(plots[0][2].reshape(3, -1)[1], 1.)
+        np.testing.assert_allclose(plots[3][2].reshape(3, -1), 1.)
+        self.assertEqual(plots[0][3], (0., 800.))
+        self.assertEqual(plots[3][3], (100., 900.))
+        self.assertEqual(plots[4][3], (0., 800.))
+        self.assertTrue(any(r"deg$^{-1}$" in label and r"km$^{-1}$" in label
+                            for label in plots[1][5]))
+
+    def test_map_height_limit_only_zooms_and_profiles_have_large_output(self):
+        heights = np.array([1200., 900., 600., 0.])
+        wavelength = self.wavelength[::10]
+        response = np.ones((3, len(heights), 1, 4, len(wavelength), 1, 1))
+        baseline = np.ones((len(heights), 4, len(wavelength), 1, 1))
+        captures = []
+
+        def capture(fig, path, *args, **kwargs):
+            image = fig.axes[1]
+            captures.append((image.get_ylim(), image.collections[0].get_array().copy(),
+                             fig.get_size_inches() * kwargs["dpi"]))
+
+        with tempfile.TemporaryDirectory() as folder, patch("matplotlib.figure.Figure.savefig", capture):
+            plot_magnetic_response_maps(response, np.arange(len(heights)), heights, wavelength, [0.5],
+                                        folder, B=[0, 0, 5], step=0.1, baseline=baseline)
+        self.assertEqual(len(captures), 3)
+        for limits, data, pixels in captures:
+            self.assertEqual(limits, (0., 800.))
+            self.assertFalse(np.any(np.ma.getmaskarray(data)))
+            self.assertEqual(data.size, len(heights) * len(wavelength))
+            self.assertTrue(np.all(data > 0))
+            self.assertGreaterEqual(pixels[0], 3000)
+            self.assertGreaterEqual(pixels[1], 1500)
+
     def test_all_depth_cli_and_emergent_only_output(self):
         import os
         import sys
@@ -467,6 +583,33 @@ class PhysicalFlowTests(unittest.TestCase):
                 np.testing.assert_array_equal(data["depth_indices"], np.arange(n))
                 np.testing.assert_array_equal(data["output_depth_indices"], [0])
                 self.assertEqual(data["response"].shape, rf.shape)
+
+    def test_normalization_cli_preserves_raw_response_and_saves_reference(self):
+        import os
+        import sys
+        from plot_physical_flow import main
+
+        n = len(self.col["height_km"])
+        baseline = np.ones((n, 4, 5, 1, 1))
+        rf = np.arange(60.).reshape(3, 1, 1, 4, 5, 1, 1)
+        reference = np.arange(1., 6.)[:, None]
+        flow_result = (np.zeros(5), np.zeros(1), np.zeros(1), np.zeros(1), baseline)
+        with tempfile.TemporaryDirectory() as folder, \
+                patch.object(sys, "argv", ["plot_physical_flow.py", "--solver", "delo",
+                                         "--n-lambda", "5", "--mu", "0.5",
+                                         "--rf-depth", "20", "--rf-emergent-only", "--rf-maps-only",
+                                         "--rf-continuum-normalized", "--rf-show-stokes", "--outdir", folder]), \
+                patch("plot_physical_flow.physical_flow", return_value=flow_result), \
+                patch("plot_physical_flow.magnetic_response", return_value=(baseline, rf)), \
+                patch("plot_physical_flow.emergent_continuum_intensity", return_value=reference), \
+                patch("plot_physical_flow.plot_spectra"), \
+                patch("plot_physical_flow.plot_magnetic_response_maps") as maps:
+            main()
+            np.testing.assert_array_equal(maps.call_args.kwargs["continuum_intensity"], reference)
+            np.testing.assert_array_equal(maps.call_args.kwargs["baseline"], baseline)
+            with np.load(os.path.join(folder, "magnetic_response.npz")) as data:
+                np.testing.assert_array_equal(data["response"], rf)
+                np.testing.assert_array_equal(data["continuum_intensity_nu"], reference)
 
     def test_magnetic_response_cli_writes_reusable_data(self):
         import os

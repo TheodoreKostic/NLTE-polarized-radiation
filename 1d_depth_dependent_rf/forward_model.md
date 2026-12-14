@@ -362,6 +362,7 @@ every output depth or creating individual plots for every node:
 python Polarization-in-spectral-lines/SolveRTE/plot_physical_flow.py \
   --solver delo --b-field 40 25 30 --mu 0.5 \
   --rf-depth all --rf-step 0.1 --rf-emergent-only --rf-maps-only --rf-npz-parameters \
+  --rf-show-stokes --rf-continuum-normalized \
   --outdir Polarization-in-spectral-lines/SolveRTE/plots_magnetic_rf_all
 ```
 
@@ -444,6 +445,38 @@ own symmetric color scale. If not all heights are selected, gray bands mark
 uncomputed nodes, not zero response; explicit `--rf-depth` selections do not
 interpolate missing heights. The ray is the one closest to `mu=0.5`.
 
+RF maps show heights from the model's lowest height up to 800 km, or to the
+top of the model if it is lower. This only changes the plotted axis limits;
+it does not mask or modify the calculated responses. Use `--rf-depth all`
+to compute emergent responses at every perturbed node rather than leaving
+uncomputed nodes gray. Add `--rf-show-stokes` to place the four
+unperturbed emergent Stokes profiles above their corresponding map columns.
+They match the wavelength spectrum plot: I in SI units per nm, and Q/I,
+U/I and V/I in percent. All requested rays appear in the profiles, while
+the maps show the ray closest to `mu=0.5`, as stated in the map title.
+This also works for propagation maps: the profiles are still emergent
+profiles, not profiles at the perturbed or displayed output heights.
+
+Add `--rf-continuum-normalized` to express map colors as
+$(1/I_c(\lambda,\mu))\,\partial S/\partial p$, where $S$ is I, Q, U or V
+and $p$ is the perturbed field component. The continuum reference is the
+emergent intensity from a separate continuum-only linear formal solution
+using the inferred gray thermal continuum, the same temperatures, lower
+boundary and ray; it varies with wavelength and is held fixed across all
+perturbations and output heights. This is not a derivative of Q/I, U/I or
+V/I. Colors have units of inverse gauss (inverse degree for spherical
+angular parameters), and additionally inverse km with `--rf-per-km`.
+This option does not change the quantities shown in the profiles.
+
+Normalization changes only map display, not the NPZ `response` or `stokes`
+arrays or the per-node line plots. The reference is included in the NPZ as
+`continuum_intensity_nu` in CGS per Hz, with axes `[wavelength, mu]`.
+The inferred continuum is used as the reference even with `--line-only`,
+which omits it from the line calculation. The map filenames acquire
+`_continuum` and/or `_profiles` suffixes so these choices do not overwrite
+the corresponding ordinary maps. Other filename overwrite limitations
+still apply.
+
 For every selected node, `rf_propagation_depthINDEX.png` shows the four
 Stokes responses against output height at the wavelength closest to line
 center. `rf_emergent_depthINDEX.png` shows the emergent spectral responses
@@ -464,7 +497,8 @@ I, Q, U and V. Color shows the signed absolute response per nm per gauss
 with an independent symmetric scale in each panel. These maps require the
 full-depth response and cannot be used with `--rf-emergent-only`.
 `--rf-output-height-range-km MIN MAX` optionally zooms their vertical axes;
-the color scales still use all output heights. Use a separate output
+it overrides the 800 km default for propagation maps only. The color scales
+still use all output heights. Use a separate output
 directory to preserve existing maps when changing the zoom.
 
 The result requires six additional full solves per selected node and its

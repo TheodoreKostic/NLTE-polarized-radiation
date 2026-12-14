@@ -57,7 +57,7 @@ import os
 import numpy as np
 
 from atmosphere import AMU, C_LIGHT, K_B, Atmosphere1D, Grid, LineModel, LineState
-from formal_solver import solve_delo, solve_short_characteristics
+from formal_solver import solve_delo, solve_short_characteristics, solve_unpolarized_transfer
 from grid_opacity import fill_grid, planck
 from plot_model_file import (
     DEFAULT_MODEL, M3_TO_CM3, W_TO_CGS, build_grid, continuum_from_tau500, cumulative_tau,
@@ -119,6 +119,27 @@ def continuum_from_line_center(col, line, v_turb):
         raise ValueError("line-center optical depths imply negative or nonfinite continuum opacity; "
                          "the tabulated depths may be too rounded or inconsistent with the line model")
     return chi_c
+
+
+def emergent_continuum_intensity(col, line, v_turb, wavelength, mu):
+    """Solve the inferred gray thermal continuum alone, returning I_nu [wavelength, mu]."""
+    wavelength = np.asarray(wavelength, dtype=float)
+    mu = np.asarray(mu, dtype=float)
+    if np.any(mu <= 0):
+        raise ValueError("continuum normalization requires outward rays")
+    chi_c = continuum_from_line_center(col, line, v_turb)
+    n, nw, nr = len(chi_c), len(wavelength), len(mu)
+    tau = cumulative_tau(chi_c[:, None], -np.diff(col["height_km"] * 1e5))
+    tau = np.broadcast_to(tau, (n, nw))
+    source = np.zeros((n, 3, nw, nr, 1))
+    source[:, 0] = planck(C_LIGHT / wavelength, col["T_K"][:, None])[:, :, None, None]
+    boundary = np.zeros((3, nw, nr, 1))
+    bottom = boundary.copy()
+    bottom[0] = planck(C_LIGHT / wavelength, col["T_K"][-1])[:, None, None]
+    result = solve_unpolarized_transfer(source, tau, mu, boundary, bottom)[0, 0, :, :, 0]
+    if not np.all(np.isfinite(result)) or np.any(result <= 0):
+        raise ValueError("continuum normalization requires finite positive emergent continuum intensity")
+    return result
 
 
 def physical_flow(col, line, v_turb, wavelength, mu, v_z=0.0, continuum=True, gamma=0.0,
@@ -428,8 +449,73 @@ def spherical_rf_parameter_suffix(spherical, step, angle_step):
             f"_angle_step_{float(angle_step)}")
 
 
+def rf_map_display(height_km, wavelength, mu, continuum_intensity, baseline):
+    """Return display limits, wavelength scaling and optional emergent Stokes profiles."""
+    heights = np.asarray(height_km)
+    wavelength = np.asarray(wavelength)
+    mu = np.asarray(mu)
+    upper = min(800., heights[0])
+    ray = int(np.argmin(np.abs(mu - 0.5)))
+    if continuum_intensity is None:
+        scale = C_LIGHT / wavelength**2 * 1e-7 / W_TO_CGS
+    else:
+        continuum_intensity = np.asarray(continuum_intensity)
+        if (continuum_intensity.shape != (len(wavelength), len(mu))
+                or not np.all(np.isfinite(continuum_intensity))
+                or np.any(continuum_intensity <= 0)):
+            raise ValueError("continuum_intensity must be positive with shape [wavelength, mu]")
+        scale = 1 / continuum_intensity[:, ray]
+    profiles = None
+    if baseline is not None:
+        baseline = np.asarray(baseline)
+        if baseline.shape != (len(heights), 4, len(wavelength), len(mu), 1):
+            raise ValueError("baseline must contain all heights, four Stokes components, wavelengths and rays")
+        profiles = baseline[0, :, :, :, 0]
+    return (heights[-1], upper), ray, scale, profiles
+
+
+def spectral_plot_values(stokes, wavelength=None):
+    """Return SI intensity and fractional polarization percentages for one ray."""
+    emergent = stokes / W_TO_CGS
+    if wavelength is not None:
+        emergent = emergent * (C_LIGHT / wavelength**2 * 1e-7)[None, :]
+    if emergent.shape[0] == 3:
+        emergent = np.vstack((emergent, np.zeros((1, emergent.shape[1]))))
+    values = stokes_percent(emergent)
+    values[3, np.abs(values[3]) < 1e-15] = 0.0
+    return values
+
+
+def rf_map_axes(rows, profiles, wavelength, mu):
+    """Create aligned spectrum and response panels."""
+    if profiles is None:
+        fig, axes = plt.subplots(rows, 4, figsize=(24, 8) if rows == 1 else (26, 18),
+                                 constrained_layout=True, squeeze=False)
+        return fig, axes
+    fig = plt.figure(figsize=(24, 12) if rows == 1 else (26, 20), constrained_layout=True)
+    grid = fig.add_gridspec(rows + 1, 4, height_ratios=[1] + [1.5] * rows)
+    axes = np.empty((rows, 4), dtype=object)
+    values = [spectral_plot_values(profiles[:, :, k], wavelength) for k in range(len(mu))]
+    labels = (r"$I_\lambda$ [W m$^{-2}$ nm$^{-1}$ sr$^{-1}$]",
+              "Q/I [%]", "U/I [%]", "V/I [%]")
+    for s, name in enumerate(("I", "Q", "U", "V")):
+        profile_ax = fig.add_subplot(grid[0, s])
+        for k, ray in enumerate(mu):
+            profile_ax.plot(wavelength * 1e7, values[k][s], label=f"mu={ray:g}")
+        profile_ax.set_ylabel(labels[s])
+        profile_ax.set_title(f"Emergent {name}")
+        profile_ax.grid(alpha=0.3)
+        if s == 0:
+            profile_ax.legend()
+        format_spectral_axis(profile_ax)
+        for row in range(rows):
+            axes[row, s] = fig.add_subplot(grid[row + 1, s], sharex=profile_ax)
+    return fig, axes
+
+
 def plot_magnetic_response_maps(response, depth_indices, height_km, wavelength, mu, outdir, B, step,
-                                per_km=False, spherical=None, angle_step=1.0):
+                                per_km=False, spherical=None, angle_step=1.0,
+                                continuum_intensity=None, baseline=None):
     """Plot emergent RFs; blank rows are uncomputed nodes."""
     height_km = np.asarray(height_km)
     wavelength = np.asarray(wavelength)
@@ -441,14 +527,17 @@ def plot_magnetic_response_maps(response, depth_indices, height_km, wavelength, 
         raise ValueError("step must be finite and positive in gauss")
     field_values = tuple(str(float(value)) for value in field)
     step_value = str(float(step))
-    height_edges, wavelength_edges, conversion = response_map_coordinates(height_km, wavelength)
-    ray = int(np.argmin(np.abs(np.asarray(mu) - 0.5)))
+    height_edges, wavelength_edges, _ = response_map_coordinates(height_km, wavelength)
+    height_limits, ray, conversion, profiles = rf_map_display(
+        height_km, wavelength, mu, continuum_intensity, baseline)
+    if height_limits[0] >= height_limits[1]:
+        raise ValueError("model must extend below 800 km to display emergent RF maps")
     os.makedirs(outdir, exist_ok=True)
     cmap = plt.get_cmap("RdBu_r").copy()
     cmap.set_bad("0.7")
     components = ("B", "theta_B", "chi_B") if spherical is not None else ("Bx", "By", "Bz")
     for component, label in enumerate(components):
-        fig, axes = plt.subplots(1, 4, figsize=(18, 5), constrained_layout=True)
+        fig, axes = rf_map_axes(1, profiles, wavelength, mu)
         for s, name in enumerate(("I", "Q", "U", "V")):
             values = np.full((len(height_km), len(wavelength)), np.nan)
             values[indices] = response[component, :, 0, s, :, ray, 0] * conversion
@@ -456,15 +545,17 @@ def plot_magnetic_response_maps(response, depth_indices, height_km, wavelength, 
             limit = np.max(np.abs(values)) if values.count() else 0.
             if limit == 0:
                 limit = 1e-30
-            ax = axes[s]
+            ax = axes[0, s]
             image = ax.pcolormesh(wavelength_edges, height_edges, values, cmap=cmap,
                                   vmin=-limit, vmax=limit, shading="flat")
-            ax.set_title(f"d{name}/d{label}")
+            ax.set_title(f"d{name}/d{label}" + (" / I_c" if continuum_intensity is not None else ""))
             ax.set_xlabel("Wavelength [nm]")
             ax.set_ylabel("Height [km]")
+            ax.set_ylim(*height_limits)
             format_spectral_axis(ax)
             parameter_unit = r"deg$^{-1}$" if spherical is not None and component > 0 else r"G$^{-1}$"
-            units = r"W m$^{-2}$ nm$^{-1}$ sr$^{-1}$ " + parameter_unit
+            units = (parameter_unit if continuum_intensity is not None
+                     else r"W m$^{-2}$ nm$^{-1}$ sr$^{-1}$ " + parameter_unit)
             fig.colorbar(image, ax=ax, label=units + (r" km$^{-1}$" if per_km else ""))
         if spherical is None:
             detail = f"B=({', '.join(field_values)}) G; finite-difference step={step_value} G"
@@ -473,8 +564,12 @@ def plot_magnetic_response_maps(response, depth_indices, height_km, wavelength, 
             detail = (f"{spherical_rf_description(spherical)}; "
                       f"steps={step:g} G, {angle_step:g} deg")
             suffix = spherical_rf_parameter_suffix(spherical, step, angle_step)
-        fig.suptitle(f"Emergent fixed-J, fixed-population RF to {label}; mu={mu[ray]:g}\n{detail}")
-        normalization_suffix = "_per_km" if per_km else ""
+        normalized_detail = "\nRF divided by emergent continuum I_c(lambda)" if continuum_intensity is not None else ""
+        fig.suptitle(f"Emergent fixed-J, fixed-population RF to {label}; mu={mu[ray]:g}\n{detail}"
+                     + normalized_detail)
+        normalization_suffix = (("_per_km" if per_km else "")
+                                + ("_continuum" if continuum_intensity is not None else "")
+                                + ("_profiles" if profiles is not None else ""))
         prefix = "rf_spherical" if spherical is not None else "rf"
         path = os.path.join(outdir, f"{prefix}_map_{label}{suffix}"
                                     f"{normalization_suffix}.png")
@@ -484,7 +579,8 @@ def plot_magnetic_response_maps(response, depth_indices, height_km, wavelength, 
 
 
 def plot_magnetic_propagation_maps(response, depth_indices, height_km, wavelength, mu, outdir,
-                                   height_limits=None, per_km=False, spherical=None):
+                                   height_limits=None, per_km=False, spherical=None,
+                                   continuum_intensity=None, baseline=None):
     """Plot wavelength versus output-height RFs for each fixed perturbation node."""
     height_km = np.asarray(height_km)
     wavelength = np.asarray(wavelength)
@@ -495,11 +591,16 @@ def plot_magnetic_propagation_maps(response, depth_indices, height_km, wavelengt
         if (height_limits.shape != (2,) or not np.all(np.isfinite(height_limits))
                 or height_limits[0] >= height_limits[1]):
             raise ValueError("height_limits must contain finite, increasing heights in km")
-    height_edges, wavelength_edges, conversion = response_map_coordinates(height_km, wavelength)
-    ray = int(np.argmin(np.abs(np.asarray(mu) - 0.5)))
+    height_edges, wavelength_edges, _ = response_map_coordinates(height_km, wavelength)
+    default_limits, ray, conversion, profiles = rf_map_display(
+        height_km, wavelength, mu, continuum_intensity, baseline)
+    if height_limits is None:
+        height_limits = default_limits
+        if height_limits[0] >= height_limits[1]:
+            raise ValueError("model must extend below 800 km or specify a propagation height range")
     os.makedirs(outdir, exist_ok=True)
     for position, depth in enumerate(depth_indices):
-        fig, axes = plt.subplots(3, 4, figsize=(20, 13), constrained_layout=True)
+        fig, axes = rf_map_axes(3, profiles, wavelength, mu)
         components = ("B", "theta_B", "chi_B") if spherical is not None else ("Bx", "By", "Bz")
         for component, label in enumerate(components):
             for s, name in enumerate(("I", "Q", "U", "V")):
@@ -511,21 +612,26 @@ def plot_magnetic_propagation_maps(response, depth_indices, height_km, wavelengt
                 image = ax.pcolormesh(wavelength_edges, height_edges, values, cmap="RdBu_r",
                                       vmin=-limit, vmax=limit, shading="flat")
                 ax.axhline(height_km[depth], color="black", linestyle="--", linewidth=0.8)
-                ax.set_title(f"d{name}/d{label}")
+                ax.set_title(f"d{name}/d{label}" + (" / I_c" if continuum_intensity is not None else ""))
                 ax.set_xlabel("Wavelength [nm]")
                 ax.set_ylabel("Output height [km]")
                 if height_limits is not None:
                     ax.set_ylim(*height_limits)
                 format_spectral_axis(ax)
                 parameter_unit = r"deg$^{-1}$" if spherical is not None and component > 0 else r"G$^{-1}$"
-                units = r"W m$^{-2}$ nm$^{-1}$ sr$^{-1}$ " + parameter_unit
+                units = (parameter_unit if continuum_intensity is not None
+                         else r"W m$^{-2}$ nm$^{-1}$ sr$^{-1}$ " + parameter_unit)
                 fig.colorbar(image, ax=ax, label=units + (r" km$^{-1}$" if per_km else ""))
         fig.suptitle(f"Fixed-J, fixed-population propagation RF; perturbation index {depth}, "
                      f"height={height_km[depth]:g} km, mu={mu[ray]:g}"
                      "\nDashed line: perturbed node; each color scale is independent"
+                     + ("\nRF divided by emergent continuum I_c(lambda)"
+                        if continuum_intensity is not None else "")
                      + (f"\n{spherical_rf_description(spherical)}"
                         if spherical is not None else ""))
-        normalization_suffix = "_per_km" if per_km else ""
+        normalization_suffix = (("_per_km" if per_km else "")
+                                + ("_continuum" if continuum_intensity is not None else "")
+                                + ("_profiles" if profiles is not None else ""))
         prefix = "rf_spherical" if spherical is not None else "rf"
         path = os.path.join(outdir, f"{prefix}_propagation_map_depth{depth}{normalization_suffix}.png")
         fig.savefig(path, dpi=150)
@@ -568,15 +674,8 @@ def plot_spectra(wavelength, nu, stokes, mu, line, delta_lambda_ref, outdir, con
         fig, panels = plt.subplots(1, 4, figsize=(19, 5.2), constrained_layout=True)
         order = np.argsort(coordinate)
         for k, ray in enumerate(mu):
-            # Convert CGS I_nu to SI; for I_lambda also multiply by |dnu/dlambda|
-            # and convert the wavelength density from per cm to per nm.
-            emergent = stokes[0, :, :, k, 0] / W_TO_CGS  # [3 or 4, NL], SI per Hz
-            if per_wavelength:
-                emergent = emergent * (C_LIGHT / wavelength**2 * 1e-7)[None, :]
-            if emergent.shape[0] == 3:
-                emergent = np.vstack((emergent, np.zeros((1, emergent.shape[1]))))
-            values = stokes_percent(emergent)
-            values[3, np.abs(values[3]) < 1e-15] = 0.0
+            values = spectral_plot_values(stokes[0, :, :, k, 0],
+                                          wavelength if per_wavelength else None)
             for i, ax in enumerate(panels):
                 ax.plot(coordinate[order], values[i, order], label=f"mu={ray:g}")
                 ax.set_xlabel(xlabel)
@@ -646,6 +745,10 @@ def main():
                         help="skip the per-node propagation and spectral RF plots")
     parser.add_argument("--rf-propagation-maps", action="store_true",
                         help="also plot wavelength versus output-height maps for selected perturbation nodes")
+    parser.add_argument("--rf-show-stokes", action="store_true",
+                        help="show emergent I and Q/I, U/I, V/I profiles above RF maps")
+    parser.add_argument("--rf-continuum-normalized", action="store_true",
+                        help="divide RF maps by emergent continuum-only intensity")
     parser.add_argument("--rf-output-height-range-km", type=float, nargs=2, metavar=("MIN", "MAX"),
                         help="zoom propagation maps to this output-height range in km; color scales use all heights")
     opacity_group = parser.add_mutually_exclusive_group()
@@ -672,7 +775,8 @@ def main():
     if args.rf_depth is not None and args.solver != "delo":
         parser.error("--rf-depth requires --solver delo")
     if args.rf_depth is None and (args.rf_emergent_only or args.rf_maps_only
-                                  or args.rf_propagation_maps or args.rf_npz_parameters or args.rf_per_km):
+                                  or args.rf_propagation_maps or args.rf_npz_parameters or args.rf_per_km
+                                  or args.rf_show_stokes or args.rf_continuum_normalized):
         parser.error("RF plot and storage options require --rf-depth")
     if args.rf_emergent_only and args.rf_propagation_maps:
         parser.error("--rf-propagation-maps requires all output depths; omit --rf-emergent-only")
@@ -727,6 +831,8 @@ def main():
     plot_spectra(wavelength, nu, stokes, mu, line, width, args.outdir, args.continuum,
                  args.solver, field_label=field_label, B=args.b_field, spectral_axis=args.spectral_axis)
     if args.rf_depth is not None:
+        continuum_reference = (emergent_continuum_intensity(col, line, v_turb, wavelength, mu)
+                               if args.rf_continuum_normalized else None)
         baseline, response = magnetic_response(
             col, line, v_turb, wavelength, mu, args.rf_depth, step=args.rf_step,
             v_z=args.v_z * 1e5, continuum=args.continuum, gamma=np.deg2rad(args.gamma_deg),
@@ -752,6 +858,8 @@ def main():
                                                      else ["Bx", "By", "Bz"]),
                                 response_parameter_units=(["G", "degree", "degree"] if spherical is not None
                                                           else ["G", "G", "G"]),
+                                **({"continuum_intensity_nu": continuum_reference}
+                                   if continuum_reference is not None else {}),
                                 **({"field_spherical": spherical, "angle_step_deg": angle_step}
                                    if spherical is not None else {}),
                                 model_file=resolve_model(args.model))
@@ -760,12 +868,15 @@ def main():
         plot_options = ({"spherical": spherical} if spherical is not None else {})
         plot_magnetic_response_maps(response, args.rf_depth, col["height_km"], wavelength, mu,
                                     args.outdir, B=args.b_field, step=args.rf_step, per_km=args.rf_per_km,
+                                    continuum_intensity=continuum_reference,
+                                    baseline=baseline if args.rf_show_stokes else None,
                                     **({"spherical": spherical, "angle_step": angle_step}
                                        if spherical is not None else {}))
         if args.rf_propagation_maps:
             plot_magnetic_propagation_maps(response, args.rf_depth, col["height_km"], wavelength, mu,
                                            args.outdir, height_limits=args.rf_output_height_range_km,
-                                           per_km=args.rf_per_km, **plot_options)
+                                           per_km=args.rf_per_km, continuum_intensity=continuum_reference,
+                                           baseline=baseline if args.rf_show_stokes else None, **plot_options)
         if not args.rf_maps_only:
             plot_magnetic_response(response, args.rf_depth, col["height_km"], wavelength, mu, line,
                                    args.outdir, emergent_only=args.rf_emergent_only, per_km=args.rf_per_km,
