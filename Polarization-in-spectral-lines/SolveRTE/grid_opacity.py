@@ -201,7 +201,7 @@ def eta0(line, n_l):
     return gratio * lam**2 * line.A_ul * n_l / (8 * np.pi)
 
 
-def rho2_magnetic(J2, line, B, theta_B, chi_B, D2, C_ul):
+def rho2_magnetic(J2, line, B, theta_B, chi_B, D2, C_ul, hanle=True):
     """Source-unit rank-2 Hanle response in the magnetic frame.
 
     The radiation tensor J^2 (vertical frame) is rotated into the frame where B is the
@@ -210,8 +210,9 @@ def rho2_magnetic(J2, line, B, theta_B, chi_B, D2, C_ul):
     This is not the population-normalized physical density matrix. Collisions
     (elastic D2 and inelastic C_ul) damp every Q equally; the magnetic term
     i Q Hu rotates and damps Q != 0 components (Hanle effect). B = 0 gives a pure damping.
+    hanle=False removes only the precession term, retaining the magnetic-frame rotation.
     """
-    Hu = 2 * np.pi * NU_LARMOR * B * line.g_u / line.A_ul
+    Hu = 2 * np.pi * NU_LARMOR * B * line.g_u / line.A_ul if hanle else 0.0
     jmag = wigner_D2(chi_B, theta_B, 0.0).conj().T @ J2
     return jmag / (1.0 + (D2 + C_ul) / line.A_ul + 1j * QS * Hu)
 
@@ -219,7 +220,7 @@ def rho2_magnetic(J2, line, B, theta_B, chi_B, D2, C_ul):
 def point_emission_and_propagation(
     JKQ, line, mu, phi, nu, T, n_l, B, theta_B, chi_B, v_los, vmic, D2, C_ul,
     gamma=0.0, rho_sign=1.0, chi_c=0.0, stimulated=True, damping=None, v_x=0.0, v_y=0.0,
-    n_u=None, wavelength_profile=False,
+    n_u=None, wavelength_profile=False, hanle=True,
 ):
     """Local emissivity and propagation matrix at one depth point for ONE magnetic field.
 
@@ -274,7 +275,7 @@ def point_emission_and_propagation(
 
     theta_m, chi_m, back = magnetic_frame_geometry(mu, phi, theta_B, chi_B, gamma)
     basis = tensor_basis_angles(theta_m, chi_m, gamma)  # [4, 3, 5, nmu, nphi]
-    rho2 = rho2_magnetic(JKQ[2], line, B, theta_B, chi_B, D2, C_ul)
+    rho2 = rho2_magnetic(JKQ[2], line, B, theta_B, chi_B, D2, C_ul, hanle=hanle)
     eps = destruction_probability(line, T, C_ul, stimulated)
     beta0 = 1.0 - eps
     j00 = JKQ[0, 2]
@@ -385,7 +386,7 @@ def total_field_samples(B, theta_B, chi_B, B_unres, n_theta=8, n_chi=8):
 def point_emission_and_propagation_unresolved(
     JKQ, line, mu, phi, nu, T, n_l, B, theta_B, chi_B, B_unres, v_los, vmic, D2, C_ul,
     gamma=0.0, rho_sign=1.0, n_theta=8, n_chi=8, chi_c=0.0, stimulated=True,
-    damping=None, v_x=0.0, v_y=0.0, wavelength_profile=False, n_u=None,
+    damping=None, v_x=0.0, v_y=0.0, wavelength_profile=False, n_u=None, hanle=True,
 ):
     """emis and eta at one depth point for a mean field plus an unresolved isotropic component.
 
@@ -411,7 +412,7 @@ def point_emission_and_propagation_unresolved(
             JKQ, line, mu, phi, nu, T, n_l, b, t, c, v_los, vmic, D2, C_ul,
             gamma=gamma, rho_sign=rho_sign, chi_c=chi_c, stimulated=stimulated,
             damping=damping, v_x=v_x, v_y=v_y, wavelength_profile=wavelength_profile,
-            n_u=n_u,
+            n_u=n_u, hanle=hanle,
         )
         emis = emis + w * e
         eta = eta + w * h
@@ -419,7 +420,7 @@ def point_emission_and_propagation_unresolved(
 
 
 def _grid_coefficients(grid, gamma, rho_sign, n_theta, n_chi, stimulated, include_continuum,
-                       wavelength_profile=False):
+                       wavelength_profile=False, hanle=True):
     """Yield emission and propagation coefficients at each depth."""
     a = grid.atm
     state = grid.line_state
@@ -435,7 +436,7 @@ def _grid_coefficients(grid, gamma, rho_sign, n_theta, n_chi, stimulated, includ
                 gamma=gamma, rho_sign=rho_sign, n_theta=n_theta, n_chi=n_chi,
                 chi_c=chi_c, stimulated=stimulated, damping=damping[k],
                 v_x=a.v_x[k], v_y=a.v_y[k], wavelength_profile=wavelength_profile,
-                n_u=None if state.n_u is None else state.n_u[k],
+                n_u=None if state.n_u is None else state.n_u[k], hanle=hanle,
             )
             continue
         yield point_emission_and_propagation(
@@ -444,7 +445,7 @@ def _grid_coefficients(grid, gamma, rho_sign, n_theta, n_chi, stimulated, includ
             state.D2[k], state.C_ul[k], gamma=gamma, rho_sign=rho_sign,
             chi_c=chi_c, stimulated=stimulated, damping=damping[k],
             v_x=a.v_x[k], v_y=a.v_y[k], n_u=None if state.n_u is None else state.n_u[k],
-            wavelength_profile=wavelength_profile,
+            wavelength_profile=wavelength_profile, hanle=hanle,
         )
 
 
@@ -458,7 +459,7 @@ def line_emissivity(grid, gamma=0.0, n_theta=8, n_chi=8, stimulated=True):
 
 
 def fill_grid(grid, gamma=0.0, rho_sign=1.0, n_theta=8, n_chi=8, stimulated=True,
-              wavelength_profile=False):
+              wavelength_profile=False, hanle=True):
     """Fill grid.emis and grid.eta from grid.JKQ, atmosphere, and line properties.
 
     The line state supplies depth-dependent n_l, optional n_u, D2 and C_ul (hence a depth-dependent photon
@@ -468,10 +469,11 @@ def fill_grid(grid, gamma=0.0, rho_sign=1.0, n_theta=8, n_chi=8, stimulated=True
     (point_emission_and_propagation_unresolved); all others use the single mean
     field directly. n_theta, n_chi set the direction quadrature of that average.
     wavelength_profile selects a linear wavelength Doppler coordinate.
+    hanle=False suppresses precession only; Zeeman and propagation terms retain the field.
     """
     for k, (emis, eta) in enumerate(_grid_coefficients(
         grid, gamma, rho_sign, n_theta, n_chi, stimulated, include_continuum=True,
-        wavelength_profile=wavelength_profile
+        wavelength_profile=wavelength_profile, hanle=hanle
     )):
         grid.emis[k], grid.eta[k] = emis, eta
     return grid

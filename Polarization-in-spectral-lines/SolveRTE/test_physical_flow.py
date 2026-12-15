@@ -1,15 +1,20 @@
 import tempfile
+import sys
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 import numpy as np
 
 from atmosphere import C_LIGHT
+from compare_hanle_zeeman import calculate_comparison, comparison_terms, no_alignment, plot_run_comparison
+from compare_magnetic_rf import (RUN_LABELS, convergence_summary, main as rf_comparison_main,
+                                 plot_rf_comparison, rf_runs, rf_terms)
 from formal_solver import solve_delo
 from grid_opacity import H_PLANCK, eta0, fill_grid, planck
 from line_profiles import voigt_function
 from plot_model_file import (
-    DEFAULT_MODEL, build_grid, cumulative_tau, read_model,
+    DEFAULT_MODEL, build_grid, cumulative_tau, plt, read_model,
     resolve_model, transfer,
 )
 from plot_physical_flow import (continuum_from_line_center, emergent_continuum_intensity,
@@ -27,6 +32,149 @@ class PhysicalFlowTests(unittest.TestCase):
         cls.wavelength, cls.width = wavelength_grid(
             cls.line, cls.line.doppler_width(cls.col["T_K"], cls.v_turb), 31, 8, None)
         cls.mu = np.array([0.5, 1.0])
+
+    def test_hanle_comparison_controls_and_normalization(self):
+        col = dict(self.col)
+        for key in ("Jbar21_re", "Jbar21_im", "Jbar22_re", "Jbar22_im"):
+            col[key] = self.col["Jbar20"] * 0.1
+        isotropic = no_alignment(col)
+        for key in ("Jbar20", "Jbar21_re", "Jbar21_im", "Jbar22_re", "Jbar22_im"):
+            np.testing.assert_array_equal(isotropic[key], 0.)
+            self.assertTrue(np.any(col[key] != 0.))
+        wavelength = self.wavelength[::10]
+        stokes = calculate_comparison(col, self.line, self.v_turb, wavelength, 0.5,
+                                       [0., 50.], 90., 0., 0.)
+        self.assertEqual(stokes.shape, (3, 2, 4, len(wavelength)))
+        np.testing.assert_allclose(stokes[1, 0], stokes[2, 0], rtol=1e-12, atol=1e-20)
+        self.assertGreater(np.max(np.abs(stokes[2, 1] - stokes[1, 1])), 1e-8 * np.max(stokes[2, 1, 0]))
+        continuum = emergent_continuum_intensity(col, self.line, self.v_turb, wavelength, [0.5])[:, 0]
+        terms = comparison_terms(stokes, continuum)
+        np.testing.assert_allclose(terms.sum(axis=0), stokes[2] / continuum, rtol=1e-12, atol=1e-15)
+        np.testing.assert_allclose(terms[2, 0], 0., atol=1e-15)
+
+    def test_hanle_switch_propagates_through_response(self):
+        wavelength = self.wavelength[::10]
+        options = dict(step=0.5, spherical=[50., 90., 0.], emergent_only=True, gamma=np.pi / 2)
+        full = magnetic_response(self.col, self.line, self.v_turb, wavelength, [0.5], [59], **options)[1]
+        off = magnetic_response(self.col, self.line, self.v_turb, wavelength, [0.5], [59],
+                                hanle=False, **options)[1]
+        self.assertEqual(full.shape, (3, 1, 1, 4, len(wavelength), 1, 1))
+        self.assertGreater(np.max(np.abs(full - off)), 0.)
+        isotropic = no_alignment(self.col)
+        a = magnetic_response(isotropic, self.line, self.v_turb, wavelength, [0.5], [59], **options)[1]
+        b = magnetic_response(isotropic, self.line, self.v_turb, wavelength, [0.5], [59],
+                              hanle=False, **options)[1]
+        np.testing.assert_allclose(a, b, rtol=1e-11, atol=1e-20)
+
+    def test_comparison_rf_runs_and_convergence(self):
+        wavelength = self.wavelength[::10]
+        options = dict(spherical=[20., 90., 0.], d2=0., gamma=np.pi / 2)
+        baselines, responses = rf_runs(self.col, self.line, self.v_turb, wavelength, 0.5,
+                                       [59], step=0.5, angle_step=1., **options)
+        self.assertEqual(responses.shape, (3, 3, 1, 1, 4, len(wavelength), 1, 1))
+        expected = magnetic_response(self.col, self.line, self.v_turb, wavelength, [0.5], [59],
+                                     step=0.5, angle_step=1., gamma=np.pi / 2, emergent_only=True,
+                                     spherical=[20., 90., 0.])
+        np.testing.assert_array_equal(baselines[2], expected[0])
+        np.testing.assert_array_equal(responses[2], expected[1])
+        terms = rf_terms(responses)
+        np.testing.assert_allclose(terms[3], responses[1] - responses[0], atol=0.)
+        np.testing.assert_allclose(terms[4], responses[2] - responses[1], atol=0.)
+        continuum = np.linspace(1., 2., len(wavelength))
+        change, amplitude = convergence_summary(responses * 2, responses, continuum)
+        normalized = np.abs(terms / continuum[None, None, None, None, None, :, None, None])
+        np.testing.assert_allclose(amplitude, np.max(normalized, axis=(2, 3, 4, 5, 6, 7)))
+        np.testing.assert_allclose(change, amplitude)
+
+    def test_comparison_rf_maps_show_signed_differences(self):
+        wavelength = self.wavelength[::10]
+        n = len(self.col["height_km"])
+        responses = np.zeros((3, 3, n, 1, 4, len(wavelength), 1, 1))
+        responses[0] = 1.
+        responses[1] = 3.
+        responses[2] = -1.
+        stokes = np.ones((3, 4, len(wavelength)))
+        with patch("matplotlib.figure.Figure.savefig") as save, \
+                patch("compare_magnetic_rf.plt.close") as close:
+            plot_rf_comparison(responses, stokes, np.full(len(wavelength), 2.),
+                               self.col["height_km"], wavelength, [20., 90., 0.],
+                               0.5, 0.5, 1., Path("unused"))
+            self.assertEqual(save.call_count, 3)
+            plot_rf_comparison(responses, stokes, np.full(len(wavelength), 2.),
+                               self.col["height_km"], wavelength, [20., 90., 0.],
+                               0.5, 0.5, 1., Path("unused"), plot_differences=True)
+        figures = [call.args[0] for call in close.call_args_list]
+        self.addCleanup(lambda: [plt.close(fig) for fig in figures])
+        self.assertEqual(save.call_count, 9)
+        filenames = [call.args[0].name for call in save.call_args_list]
+        self.assertTrue(all(name.startswith("rf_comparison_") for name in filenames[:3]))
+        for figure, filename in zip(figures, filenames):
+            maps = [ax for ax in figure.axes if ax.get_ylabel().endswith("Height [km]")]
+            expected = (1., -2.) if filename.startswith("rf_difference_") else (0.5, 1.5, -0.5)
+            self.assertEqual(len(maps), 4 * len(expected))
+            for component in range(4):
+                group = maps[component * len(expected):(component + 1) * len(expected)]
+                self.assertEqual(len({ax.collections[0].get_clim() for ax in group}), 1)
+                for ax, value in zip(group, expected):
+                    np.testing.assert_allclose(ax.collections[0].get_array(), value)
+                    np.testing.assert_allclose(ax.get_ylim(), (self.col["height_km"][-1], 800.))
+
+    def test_saved_rf_can_be_replotted_without_recalculation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path, outdir = Path(tmp) / "rf.npz", Path(tmp) / "plots"
+            np.savez_compressed(path, responses=np.ones((3, 3, 3, 1, 4, 3, 1, 1)),
+                                stokes=np.ones((3, 3, 4, 3, 1, 1)),
+                                height_km=[900., 400., 0.], wavelength_cm=[4.5e-5, 4.6e-5, 4.7e-5],
+                                continuum_intensity_nu=[2., 2., 2.], spherical=[20., 90., 0.],
+                                run_order=RUN_LABELS, depth_indices=[0, 1, 2], mu=0.5,
+                                step_gauss=0.5, angle_step_deg=1.)
+            arguments = ["compare_magnetic_rf.py", "--plot-only", str(path),
+                         "--outdir", str(outdir), "--plot-differences"]
+            with patch.object(sys, "argv", arguments), \
+                    patch("compare_magnetic_rf.plot_rf_comparison") as plot, \
+                    patch("compare_magnetic_rf.rf_runs") as calculate:
+                rf_comparison_main()
+            self.assertTrue(outdir.is_dir())
+            calculate.assert_not_called()
+            self.assertTrue(plot.call_args.kwargs["plot_differences"])
+            np.testing.assert_array_equal(plot.call_args.args[1], np.ones((3, 4, 3)))
+
+    def test_direct_comparison_plots_use_each_normalized_run(self):
+        stokes = np.arange(3 * 2 * 4 * 3, dtype=float).reshape(3, 2, 4, 3) - 25
+        stokes[:, :, 0] = np.arange(18, dtype=float).reshape(3, 2, 3) + 10
+        continuum = np.array([2., 3., 4.])
+        expected = stokes.copy()
+        expected[:, :, 0] = stokes[:, :, 0] / continuum
+        expected[:, :, 1:] = 100 * stokes[:, :, 1:] / stokes[:, :, 0, None, :]
+        fields = np.array([0., 20.])
+        with patch("matplotlib.figure.Figure.savefig") as save, \
+                patch("compare_hanle_zeeman.plt.close") as close:
+            plot_run_comparison(stokes, continuum, self.wavelength[:3], fields,
+                                90., 0., 0.5, Path("unused"))
+        figures = [call.args[0] for call in close.call_args_list]
+        self.addCleanup(lambda: [plt.close(fig) for fig in figures])
+        self.assertEqual(len(figures), 9)
+        for component, figure in enumerate(figures[:4]):
+            images = [ax.images[0] for ax in figure.axes[:3]]
+            for run, image in enumerate(images):
+                np.testing.assert_allclose(image.get_array(), expected[run, :, component])
+            self.assertEqual(len({image.get_clim() for image in images}), 1)
+        for field_index, figure in enumerate(figures[4:6]):
+            for component, ax in enumerate(figure.axes):
+                for run, line in enumerate(ax.lines):
+                    np.testing.assert_allclose(line.get_ydata(), expected[run, field_index, component])
+        for run, figure in enumerate(figures[6:]):
+            for component, ax in enumerate(figure.axes):
+                for field_index, line in enumerate(ax.lines):
+                    np.testing.assert_allclose(line.get_ydata(), expected[run, field_index, component])
+        self.assertEqual(save.call_count, 9)
+
+    def test_direct_comparison_rejects_nonpositive_intensity(self):
+        stokes = np.ones((3, 2, 4, 3))
+        stokes[1, 0, 0, 1] = 0.
+        with self.assertRaisesRegex(ValueError, "positive I"):
+            plot_run_comparison(stokes, np.ones(3), self.wavelength[:3], np.array([0., 20.]),
+                                90., 0., 0.5, Path("unused"))
 
     def test_static_flow_matches_tabulated_depth_and_source(self):
         nu, x, source, tau, stokes = physical_flow(

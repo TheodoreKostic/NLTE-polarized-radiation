@@ -8,7 +8,7 @@ import numpy as np
 
 from atmosphere import C_LIGHT, K_B, LineModel
 from grid_opacity import (H_PLANCK, eta0, planck, point_emission_and_propagation,
-                          point_emission_and_propagation_unresolved)
+                          point_emission_and_propagation_unresolved, rho2_magnetic, wigner_D2)
 from line_profiles import voigt_function
 from plot_model_file import (DEFAULT_MODEL, build_grid, plot_all_mu_spectra_doppler,
                              plot_spectrum_doppler, radiation_anisotropy,
@@ -181,6 +181,44 @@ class PlotQuantitiesTests(unittest.TestCase):
             n_theta=4, n_chi=8)
         for coeff in random:
             self.assertLess(np.max(np.abs(coeff[3])), np.max(np.abs(coeff[0])) * 1e-12)
+
+    def test_hanle_counterfactual_preserves_transfer_and_frame(self):
+        line = LineModel(6.5e14, 2e8, 1., 1., 1., 0., 87.6)
+        jkq = np.zeros((3, 5), complex)
+        jkq[0, 2], jkq[2, 2] = 1e-5, 1e-6
+        jkq[2, 3], jkq[2, 1] = 2e-7 + 1e-7j, -2e-7 + 1e-7j
+        jkq[2, 4], jkq[2, 0] = 1e-7 - 2e-7j, 1e-7 + 2e-7j
+        d2, c_ul = 3e7, 1e6
+        for theta, chi in ((0., 0.), (0.8, 0.7), (2., -1.)):
+            rotated = wigner_D2(chi, theta, 0.) @ rho2_magnetic(
+                jkq[2], line, 100., theta, chi, d2, c_ul, hanle=False)
+            np.testing.assert_allclose(rotated, jkq[2] / (1 + (d2 + c_ul) / line.A_ul),
+                                       rtol=1e-12, atol=1e-20)
+        prefix = (jkq, line, np.array([0.5]), np.array([0.]), np.linspace(-2e9, 2e9, 7),
+                  6000., 1e10)
+        tail = (0., 0., d2, c_ul)
+        def direct(field, hanle, moments=jkq):
+            return point_emission_and_propagation(
+                moments, *prefix[1:], field, 0.8, 0.7, *tail,
+                n_u=3e8, damping=0.01, hanle=hanle)
+
+        for a, b in zip(direct(0., True), direct(0., False)):
+            np.testing.assert_allclose(a, b, rtol=1e-13, atol=1e-30)
+        full, off = direct(100., True), direct(100., False)
+        np.testing.assert_array_equal(full[1], off[1])
+        self.assertGreater(np.max(np.abs(full[0] - off[0])), 1e-8 * np.max(np.abs(full[0])))
+        no_rank2 = jkq.copy()
+        no_rank2[2] = 0.
+        for a, b in zip(direct(100., True, no_rank2), direct(100., False, no_rank2)):
+            np.testing.assert_array_equal(a, b)
+
+        unresolved = []
+        for flag in (True, False):
+            unresolved.append(point_emission_and_propagation_unresolved(
+                *prefix, 50., 0.8, 0.7, 20., *tail, n_u=3e8, damping=0.01,
+                n_theta=3, n_chi=4, hanle=flag))
+        np.testing.assert_array_equal(unresolved[0][1], unresolved[1][1])
+        self.assertGreater(np.max(np.abs(unresolved[0][0] - unresolved[1][0])), 0.)
 
     def test_population_lte_kirchhoff_for_zeeman_components(self):
         line = LineModel(6.5e14, 2e8, 1., 1., 1., 0., 87.6)

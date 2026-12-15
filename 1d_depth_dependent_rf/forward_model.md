@@ -8,6 +8,126 @@ the [response-function plan](flow.md); it does **not** calculate response
 functions self-consistently or iterate the radiation field to NLTE
 self-consistency. Optional magnetic RFs are computed with those inputs fixed.
 
+## Controlled Hanle and alignment comparison
+
+From the repository root, run the initial case-3 field scan with:
+
+```bash
+python Polarization-in-spectral-lines/SolveRTE/compare_hanle_zeeman.py \
+  --theta 90 --chi 0 --mu 0.5 \
+  --outdir Polarization-in-spectral-lines/SolveRTE/plots_hanle_zeeman_case3_mu05
+```
+
+The output directory must not already exist. The default field strengths are
+0, 1, 5, 10, 20, 50, 100, 200 and 500 G; use `--fields` to select an
+increasing sequence. `--n-lambda` and `--extent` control the wavelength
+sampling, `--d2` sets elastic depolarization in s⁻¹, and `--help` lists the
+other geometry and model options. This comparison uses DELO, an inferred
+gray thermal continuum, the same fixed populations and continuum boundary in
+every run, zero unresolved field and velocity, and a 90° Stokes reference.
+
+At each field the script solves:
+
+* **A, no alignment:** all supplied rank-2 radiation tensors are zero.
+* **B, no Hanle:** the prescribed tensors are retained, but the
+  magnetic precession term in the upper-level alignment is suppressed.
+* **C, full:** the usual model, including precession.
+
+The actual magnetic field remains present in Zeeman emission, opacity and
+magneto-optical propagation in all three cases. The `comparison_ABC_*.png`
+maps show A, B and C side by side for I, Q, U and V, and
+`profiles_ABC_*.png` overlays their spectra at each field strength.
+`profiles_vs_field_A.png`, `profiles_vs_field_B.png` and
+`profiles_vs_field_C.png` instead overlay the different magnetic fields
+separately for each case. Intensity is I/I_c, with the same emergent
+continuum-only intensity I_c(λ, μ); polarization is 100 Q/I, 100 U/I and
+100 V/I in percent, using each run's own line intensity I. The three panels
+of each map use a common color scale. Curves that agree can overlap.
+
+The original `comparison_Q.png`, `comparison_U.png` and `comparison_V.png`
+maps instead show A, B − A and C − B with a common signed color scale for
+each Stokes component, divided by the common I_c, not by I. Field values on
+all maps are **equally spaced samples**, not a linear field axis. In
+`comparison_maxima.png`, maxima are
+taken independently across the sampled wavelengths; they need not occur at
+the same wavelength.
+
+`comparison.npz` stores the absolute emergent Stokes values per Hz, the
+continuum, normalized terms, axes, run order, geometry, model filename and
+its SHA-256 hash. Its Stokes shape is `[run, field, IQUV, wavelength]`.
+
+These are **conditional differences**, not a unique decomposition into
+independent physical mechanisms. A includes Zeeman-related and propagation
+effects; B − A includes alignment with propagation; and C − B is the
+change due to precession with the other inputs held fixed. Cancellation and
+magneto-optical coupling matter. This scan does not locate a height of
+formation or establish universal field thresholds. The example atmosphere
+has preliminary collision rates and the calculation does not update the
+radiation tensors or populations self-consistently.
+
+### Depth-dependent magnetic RF comparison
+
+After producing a scan, use its saved data to compute the same three cases'
+nodal, emergent RFs. For example, from the repository root:
+
+```bash
+python Polarization-in-spectral-lines/SolveRTE/compare_magnetic_rf.py \
+  Polarization-in-spectral-lines/SolveRTE/plots_hanle_zeeman_case3_mu05/comparison.npz \
+  --fields 20 100 500 --step 0.5 --angle-step 1 \
+  --outdir Polarization-in-spectral-lines/SolveRTE/my_hanle_zeeman_rf
+```
+
+This can take a long time: each field and case requires perturbing every
+atmospheric node. The output directory must be new, and field strengths must
+be present in the input scan. The model's SHA-256 must match the scan; use
+`--model` if the same model file has moved. The script checks the recomputed
+unperturbed spectra against the scan before saving RF results.
+
+Each field directory contains three maps, for perturbations in field strength,
+inclination and azimuth. Each shows the A, B and C emergent Stokes profiles
+above three RF rows: A, B and C. Add `--plot-differences` to also save
+separate figures with B − A and C − B. Within each figure, rows for the
+same Stokes component share a signed color scale. Difference figures use
+their own scales, which can differ from the A/B/C figures.
+
+To replot an existing RF file without repeating the calculations, for example:
+
+```bash
+python Polarization-in-spectral-lines/SolveRTE/compare_magnetic_rf.py \
+  --plot-only Polarization-in-spectral-lines/SolveRTE/plots_hanle_zeeman_rf_case3_mu05/field20/B_20G/rf_comparison.npz \
+  --plot-differences \
+  --outdir Polarization-in-spectral-lines/SolveRTE/my_replotted_rf
+```
+
+The replot output directory must also be new. Omit `--plot-differences` to
+produce only the A/B/C figures. The displayed height range runs from the
+model bottom to 800 km, but RFs are computed and saved for **all** nodes.
+The RF colors are raw Stokes derivatives divided by the fixed emergent
+continuum I_c, with units per G for strength and per degree for angles. They
+are **not derivatives of Q/I, U/I or V/I**, which are the percentages
+shown in the profile panels.
+
+`rf_comparison.npz` stores the three raw RF arrays, baselines, geometry,
+height and wavelength grids, continuum, step sizes, and scan/model hashes.
+The response shape is `[run, parameter, input node, output depth, IQUV,
+wavelength, mu, phi]`; output depth has length one for emergent RFs. These are
+nodal sensitivities of the discretized model, not RF densities per km.
+
+By default the calculation also repeats the RFs at nodes closest to 200,
+500 and 800 km with both steps halved. `--check-heights` changes those
+sampled heights. The saved convergence arrays report, separately for each
+case or difference and each parameter, the largest absolute half-step change
+and largest fine-step amplitude over those nodes, Stokes components and
+wavelengths, divided by I_c. These are a **sampled** convergence check,
+not proof that every node has converged; compare their magnitudes rather
+than interpreting ratios where the signal is near zero.
+
+The RF differences measure changes in **sensitivity**, not signals or
+formation-height boundaries. The Python functions `physical_flow` and
+`magnetic_response` accept `hanle=False`; the older plotting CLI does not
+expose this switch. All comparisons retain fixed populations, radiation
+tensors, continuum and boundaries.
+
 ## Why can U and V appear?
 
 The prescribed $\bar J^K_Q$ describe the **incident, profile-averaged

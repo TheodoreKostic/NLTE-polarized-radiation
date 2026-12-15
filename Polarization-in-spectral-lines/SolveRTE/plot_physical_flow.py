@@ -144,7 +144,7 @@ def emergent_continuum_intensity(col, line, v_turb, wavelength, mu):
 
 def physical_flow(col, line, v_turb, wavelength, mu, v_z=0.0, continuum=True, gamma=0.0,
                   solver="sc", B=None, B_unres: float | np.ndarray = 0.0,
-                  D2: float | np.ndarray = 0.0, n_theta=8, n_chi=8):
+                  D2: float | np.ndarray = 0.0, n_theta=8, n_chi=8, hanle=True):
     """Return frequency offsets, reduced x, source, optical depth, and Stokes.
 
     Wavelength [NL] is in cm; mu [Nmu] contains outward ray cosines.
@@ -155,6 +155,7 @@ def physical_flow(col, line, v_turb, wavelength, mu, v_z=0.0, continuum=True, ga
     B is a Cartesian field in gauss, either [3] or [ND, 3]. B_unres [G] and
     D2 [s^-1] are scalars or [ND]; the unresolved direction quadrature is
     n_theta by n_chi. Nonzero fields require solver="delo".
+    hanle=False is a diagnostic that suppresses precession without suppressing Zeeman splitting.
     With polarized propagation, source is j[:3]/eta_I, not K^-1 j.
     The tabulated half-cell is included in tau, but the boundary of the formal
     solution is at the top grid point; no transfer through that half-cell is solved.
@@ -209,7 +210,7 @@ def physical_flow(col, line, v_turb, wavelength, mu, v_z=0.0, continuum=True, ga
     x = (wavelength[None, :, None, None]
          - line.lambda0 * (1 - v_proj[:, None] / C_LIGHT))
     x = x / delta_lambda[:, None, None, None]  # [ND, NL, Nmu, 1]
-    fill_grid(grid, gamma=gamma, n_theta=n_theta, n_chi=n_chi, wavelength_profile=True)
+    fill_grid(grid, gamma=gamma, n_theta=n_theta, n_chi=n_chi, wavelength_profile=True, hanle=hanle)
 
     # eta_I is [ND, NL, Nmu, 1], j and S are [ND, 3, NL, Nmu, 1].
     eta_i = grid.eta[:, 0]
@@ -255,7 +256,7 @@ def spherical_field_cartesian(spherical):
 def magnetic_response(col, line, v_turb, wavelength, mu, depth_indices, step=0.01,
                       v_z=0.0, continuum=True, gamma=0.0, B=None, B_unres=0.0,
                       D2=0.0, n_theta=8, n_chi=8, emergent_only=False,
-                      spherical=None, angle_step=1.0):
+                      spherical=None, angle_step=1.0, hanle=True):
     """Full-DELO response to a field perturbation at individual depth nodes.
 
     Returns (baseline, response). The baseline Stokes field has shape
@@ -279,6 +280,7 @@ def magnetic_response(col, line, v_turb, wavelength, mu, depth_indices, step=0.0
     follows a smooth signed-angle path through poles. Do not supply both B and
     spherical. Storage scales with both
     the number of selected perturbation depths and all output depths.
+    hanle=False removes precession from each perturbed calculation only.
     """
     if not np.isfinite(step) or step <= 0:
         raise ValueError("step must be finite and positive in gauss")
@@ -305,7 +307,7 @@ def magnetic_response(col, line, v_turb, wavelength, mu, depth_indices, step=0.0
     field = field.copy()
     cartesian = spherical_field_cartesian(field) if spherical is not None else field
     options = dict(v_z=v_z, continuum=continuum, gamma=gamma, solver="delo",
-                   B_unres=B_unres, D2=D2, n_theta=n_theta, n_chi=n_chi)
+                   B_unres=B_unres, D2=D2, n_theta=n_theta, n_chi=n_chi, hanle=hanle)
     baseline = physical_flow(col, line, v_turb, wavelength, mu, B=cartesian, **options)[-1]
     output_depths = 1 if emergent_only else len(baseline)
     response = np.empty((3, len(indices), output_depths) + baseline.shape[1:])
