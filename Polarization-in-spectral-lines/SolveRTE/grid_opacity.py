@@ -29,7 +29,8 @@ are neglected. Other transitions and their alignment transfer are also omitted.
 with T^K'_Q evaluated in the magnetic frame, and Q/U (and rho_Q/rho_U) rotated
 back to the reference of the vertical frame, as in the "fixed_gamma_rotate_qu_back"
 mode. The source-unit rank-2 quantity called rho^2_Q in the code is
-[D^dagger J^2]_Q / (1 + (C_ul + D2)/A + i Q Hu); it is not the physical
+conj([D^T J^2]_Q) / (1 + (C_ul + D2)/A + i Q Hu), with J^2 in the vertical frame
+(see rho2_magnetic); it is not the physical
 density matrix until combined with the appropriate population normalization.
 
 Units: eta in cm^-1, emission j_i (array name emis) in erg s^-1 cm^-3 Hz^-1 sr^-1 when J^K_Q is in
@@ -204,17 +205,19 @@ def eta0(line, n_l):
 def rho2_magnetic(J2, line, B, theta_B, chi_B, D2, C_ul, hanle=True):
     """Source-unit rank-2 Hanle response in the magnetic frame.
 
-    The radiation tensor J^2 (vertical frame) is rotated into the frame where B is the
-    quantization axis, where the Hanle operator is diagonal:
-        rho^2_Q = [D^dagger J^2]_Q / (1 + (D2 + C_ul)/A + i Q Hu),   Hu = 2 pi nu_L gJu B / A.
+    J2 is J^2_Q = oint dOmega/4pi T^2_Q(i) S_i in the vertical frame (LL04 Eq. 5.157,
+    as returned by grid_tensors.jkq_from_stokes). It is rotated into the frame where B
+    is the quantization axis, [J^2_Q]_B = sum_P D_{PQ} J^2_P, where the Hanle operator
+    is diagonal. Since rho^2_Q ~ (-1)^Q J^2_{-Q} = conj(J^2_Q):
+        rho^2_Q = conj([J^2_Q]_B) / (1 + (D2 + C_ul)/A + i Q Hu),   Hu = 2 pi nu_L gJu B / A.
     This is not the population-normalized physical density matrix. Collisions
     (elastic D2 and inelastic C_ul) damp every Q equally; the magnetic term
     i Q Hu rotates and damps Q != 0 components (Hanle effect). B = 0 gives a pure damping.
     hanle=False removes only the precession term, retaining the magnetic-frame rotation.
     """
     Hu = 2 * np.pi * NU_LARMOR * B * line.g_u / line.A_ul if hanle else 0.0
-    jmag = wigner_D2(chi_B, theta_B, 0.0).conj().T @ J2
-    return jmag / (1.0 + (D2 + C_ul) / line.A_ul + 1j * QS * Hu)
+    jmag = wigner_D2(chi_B, theta_B, 0.0).T @ J2
+    return np.conj(jmag) / (1.0 + (D2 + C_ul) / line.A_ul + 1j * QS * Hu)
 
 
 def point_emission_and_propagation(

@@ -9,6 +9,7 @@ import numpy as np
 from atmosphere import C_LIGHT, K_B, LineModel
 from grid_opacity import (H_PLANCK, eta0, planck, point_emission_and_propagation,
                           point_emission_and_propagation_unresolved, rho2_magnetic, wigner_D2)
+from grid_tensors import emissivity_from_rho_grid, solve_rho_point, tensor_basis
 from line_profiles import voigt_function
 from plot_model_file import (DEFAULT_MODEL, build_grid, plot_all_mu_spectra_doppler,
                              plot_spectrum_doppler, radiation_anisotropy,
@@ -182,6 +183,40 @@ class PlotQuantitiesTests(unittest.TestCase):
         for coeff in random:
             self.assertLess(np.max(np.abs(coeff[3])), np.max(np.abs(coeff[0])) * 1e-12)
 
+    def test_tensor_phase_matches_rayleigh_scattering_of_a_beam(self):
+        line = LineModel(6.5e14, 2e8, 1., 1., 1., 0., 87.6)
+        beam_mu, beam_chi = 0.5, 0.7
+
+        def beam_tensors(chi):
+            return tensor_basis(np.array([beam_mu]), np.array([chi]))[0, :, :, 0, 0]
+
+        def emission(jkq, mu, phi, field, theta_b, chi_b):
+            return point_emission_and_propagation(
+                jkq, line, np.array([mu]), np.array([phi]), np.array([0.]), 6000., 1e10,
+                field, theta_b, chi_b, 0., 0., 0., 0., damping=0.01)[0][:, 0, 0, 0]
+
+        jkq = beam_tensors(beam_chi)
+        isotropic = np.zeros((3, 5), complex)
+        isotropic[0, 2] = 1.
+        # along the beam, and at 90 degrees to it
+        for mu, phi, intensity, polarization in ((beam_mu, beam_chi, 1.5, 0.),
+                                                 (np.sqrt(3) / 2, beam_chi + np.pi, 0.75, 1.)):
+            for theta_b, chi_b in ((0., 0.), (0.8, 0.7), (2., -1.)):
+                scattered = emission(jkq, mu, phi, 0., theta_b, chi_b)
+                reference = emission(isotropic, mu, phi, 0., theta_b, chi_b)[0]
+                self.assertAlmostEqual(scattered[0] / reference, intensity)
+                self.assertAlmostEqual(np.hypot(*scattered[1:3]) / scattered[0], polarization)
+            vertical = emissivity_from_rho_grid(
+                solve_rho_point(jkq, line, 0., 0.8, 0.7, 0.),
+                tensor_basis(np.array([mu]), np.array([phi])))[:, 0, 0]
+            self.assertAlmostEqual(vertical[0], intensity)
+            self.assertAlmostEqual(np.hypot(*vertical[1:3]) / vertical[0], polarization)
+
+        turn = 1.1
+        first = emission(jkq, 0.6, 0.2, 30., 0.8, -0.4)
+        turned = emission(beam_tensors(beam_chi + turn), 0.6, 0.2 + turn, 30., 0.8, -0.4 + turn)
+        np.testing.assert_allclose(turned, first, rtol=1e-12, atol=np.max(np.abs(first)) * 1e-13)
+
     def test_hanle_counterfactual_preserves_transfer_and_frame(self):
         line = LineModel(6.5e14, 2e8, 1., 1., 1., 0., 87.6)
         jkq = np.zeros((3, 5), complex)
@@ -192,7 +227,7 @@ class PlotQuantitiesTests(unittest.TestCase):
         for theta, chi in ((0., 0.), (0.8, 0.7), (2., -1.)):
             rotated = wigner_D2(chi, theta, 0.) @ rho2_magnetic(
                 jkq[2], line, 100., theta, chi, d2, c_ul, hanle=False)
-            np.testing.assert_allclose(rotated, jkq[2] / (1 + (d2 + c_ul) / line.A_ul),
+            np.testing.assert_allclose(rotated, np.conj(jkq[2]) / (1 + (d2 + c_ul) / line.A_ul),
                                        rtol=1e-12, atol=1e-20)
         prefix = (jkq, line, np.array([0.5]), np.array([0.]), np.linspace(-2e9, 2e9, 7),
                   6000., 1e10)

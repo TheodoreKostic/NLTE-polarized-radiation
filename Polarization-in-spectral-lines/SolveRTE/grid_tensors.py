@@ -156,14 +156,15 @@ def solve_rho_point(JKQ, line, B, theta_B, chi_B, D2, C_ul=0.0, w2=1.0):
 
     rho^0_0 = J^0_0 / (1 + C_ul/A) is a placeholder for the full statistical
     equilibrium and equals J^0_0 for C_ul = 0 (as in hanle_polarization_corrected).
-    rho^2_Q = w2 * [D H D^dagger J^2]_Q with the rank-2 relaxation
-    1 + (C_ul + D2)/A + i Q Hu. w2 is the polarizability factor (1 for Ju=1, Jl=0).
+    rho^2_Q = w2 * [D H D^dagger conj(J^2)]_Q with the rank-2 relaxation
+    1 + (C_ul + D2)/A + i Q Hu and J^2_Q = oint T^2_Q S dOmega/4pi as input.
+    w2 is the polarizability factor (1 for Ju=1, Jl=0).
     """
     rho_matrix = np.zeros((3, 5), dtype=complex)
     rho_matrix[0, 2] = JKQ[0, 2] / (1.0 + C_ul / line.A_ul)
     Hu = 2 * np.pi * NU_LARMOR * B * line.g_u / line.A_ul
     H = hanle_operator_general(Hu, (D2 + C_ul) / line.A_ul, theta_B, chi_B)
-    rho_matrix[2] = w2 * (H @ JKQ[2])
+    rho_matrix[2] = w2 * (H @ np.conj(JKQ[2]))
     return rho_matrix
 
 

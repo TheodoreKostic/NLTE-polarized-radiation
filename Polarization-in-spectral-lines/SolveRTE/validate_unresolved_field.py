@@ -62,7 +62,7 @@ for name, k in (("eta_V", 3), ("rho_V", 6)):
 th, ch, wt = isotropic_field_directions(8, 8)
 avg = sum(w * wigner_D2(c, t, 0.0) @ rho2_magnetic(J2, LINE, 1e5, t, c, 0.0, 0.0)
           for t, c, w in zip(th, ch, wt))
-check("strong isotropic field: <rho^2> -> J^2/5", np.abs(avg - J2 / 5).max(), 1e-3)
+check("strong isotropic field: <rho^2> -> J^2*/5", np.abs(avg - np.conj(J2) / 5).max(), 1e-3)
 
 # 7. Direction quadrature converges. Smooth case: unresolved part larger than the mean.
 eA, hA = unres(5.0, 1.1, 0.7, 50.0, n_theta=16, n_chi=16)

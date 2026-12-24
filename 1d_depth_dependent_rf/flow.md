@@ -10,7 +10,32 @@ Given SNAPI or even better Lightweaver, we can calculate the lower level populat
 
 Flow:
 
+For an ordered description of the current synthesis, see
+[Fixed-population magnetic forward model](forward_model.md).
+
 1) Calculate locally the polarized emission vector and absorption matrix. This is pretty much done. 
+
+    The population-based forward path uses prescribed $n_l,n_u,\bar J^K_Q$ and
+    two-level radiative pumping for the upper-level alignment, with Hanle
+    precession and relaxation by $A_{ul}+C_{ul}+D^{(2)}$. Isotropic stimulated
+    emission is included in the propagation coefficient; its effects on
+    alignment and polarized propagation are neglected. Pumping and relaxation
+    through other transitions are also omitted. This is not a self-consistent
+    multilevel polarized solution. The moments and populations remain fixed
+    as the field changes, including when Zeeman splitting would alter the
+    profile-weighted pumping. $D^{(2)}$ is supplied separately from line
+    broadening. The population-based rank-2 emission no longer carries the
+    thermal stimulated factor, including at zero field.
+
+    `Polarization-in-spectral-lines/SolveRTE/plot_physical_flow.py --solver delo
+    --b-field BX BY BZ --d2 RATE` synthesizes a constant field (gauss) and
+    depolarization rate (s^-1); `--b-unres` adds an isotropic microstructured
+    field. The `physical_flow` API also accepts depth-dependent arrays. Check
+    unresolved-field quadrature convergence when using that option. The gray
+    thermal continuum is reconstructed once from the static zero-field model;
+    its inversion is sensitive to rounding of the tabulated optical depths.
+    Model files can additionally supply `Jbar21_re`, `Jbar21_im`,
+    `Jbar22_re`, and `Jbar22_im`; omitted columns default to zero.
 
     a) Include the turbulent depolarization as an option. 
 

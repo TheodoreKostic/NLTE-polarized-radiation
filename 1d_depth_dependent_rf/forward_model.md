@@ -272,7 +272,10 @@ emission. This is a model calculation, not an observational benchmark.
    $\bar J^2_1=\texttt{Jbar21_re}+i\,\texttt{Jbar21_im}$ and similarly for
    $\bar J^2_2$, then fills the negative-Q components using
    $\bar J^2_{-Q}=(-1)^Q(\bar J^2_Q)^*$. Unsupported `Jbar` column names
-   are rejected, rather than silently ignored.
+   are rejected, rather than silently ignored. The phase convention is
+   $\bar J^K_Q=\oint (d\Omega/4\pi)\sum_i \mathcal T^K_Q(i,\boldsymbol\Omega)\,S_i$
+   (LL04 Eq. 5.157), with the profile average, as computed by
+   `grid_tensors.jkq_from_stokes()`.
 
    Thus the input comprises six independent **real numbers**: two real
    $Q=0$ components and the real and imaginary parts for $Q=1,2$. Rank-1
@@ -314,12 +317,16 @@ emission. This is a model calculation, not an observational benchmark.
    collisional response:
 
    $$
-   R^2_Q={(\mathsf D^\dagger \bar J^2)_Q
+   R^2_Q={\big[(\mathsf D^{\mathsf T} \bar J^2)_Q\big]^*
      \over 1+(C_{ul}+D^{(2)})/A_{ul}+iQH_u},\qquad
    H_u={2\pi\,\nu_\mathrm{Larmor}\,g_u B\over A_{ul}}.
    $$
 
-   Here $\nu_\mathrm{Larmor}=1.3996\times10^6$ Hz/G. The variable called
+   Here $\mathsf D=\mathsf D^2(\chi_B,\theta_B,0)$, so
+   $(\mathsf D^{\mathsf T}\bar J^2)_Q$ is the radiation tensor in the magnetic
+   frame. The complex conjugate arises because the upper-level coherence
+   $\rho^2_Q$ is pumped by $(-1)^Q\bar J^2_{-Q}=(\bar J^2_Q)^*$.
+   Also, $\nu_\mathrm{Larmor}=1.3996\times10^6$ Hz/G. The variable called
    `rho2` in the code is a **source-unit response**, not the physical
    population-normalized density matrix on its own. Inclination, Hanle
    precession and collisions affect the resulting alignment and coherences.
