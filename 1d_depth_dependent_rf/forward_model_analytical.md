@@ -101,8 +101,14 @@ where $`S_i=(I,Q,U,V)`$ is the incident Stokes vector, $`\phi`$ the normalized
 absorption profile and $`\mathcal T^K_Q`$ the geometric tensors of Landi
 Degl'Innocenti & Landolfi (2004, LL04; Table 5.6).
 
-Only $`K=2`$ enters the emissivity, because $`n_u`$ sets the isotropic emission
-(Section 8). The supplied model has only $`\bar J^2_0`$.
+The supplied model includes $`\bar J^0_0`$ and $`\bar J^2_0`$. The latter
+describes radiation anisotropy and is generally nonzero, although it may vanish
+or change sign at particular heights. Among the rank-2 components, only
+$`\bar J^2_0`$ is supplied in the vertical frame; rotation into the magnetic
+frame can produce nonzero $`\bar J^2_{Q\ne0}`$ components.
+
+The rank-2 radiation tensor pumps the alignment-dependent emission, while
+$`n_u`$ sets the isotropic emission in this model (Section 8).
 
 ## 5. Atomic alignment
 
@@ -412,7 +418,7 @@ These were one-off checks and are not part of the test suite. The Rayleigh limit
 is covered by a regression test in
 [test_plot_model_file.py](../Polarization-in-spectral-lines/SolveRTE/test_plot_model_file.py).
 
-The equations have not been compared line by line with LL04.
+The equations have not been compared line by line with LL04 <b>yet</b>.
 
 ## References
 
