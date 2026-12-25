@@ -1,0 +1,50 @@
+{
+  "convention": "MURaM x vertical; inclination from +x; azimuth +y toward +z",
+  "scaling": "stored field multiplied by sqrt(4*pi) to obtain gauss",
+  "slices": [
+    {
+      "label": "log tau = 0",
+      "file": "/home/mistflow/Documents/ISSI_2D/tau_slice_1.000.000000",
+      "shape": [
+        1536,
+        1536
+      ],
+      "time_s": 0.0,
+      "pixels": 2359296,
+      "zero_field_pixels": 0,
+      "zero_horizontal_pixels": 0,
+      "strength_mean_G": 123.78835281292079,
+      "strength_quantiles_G": {
+        "10": 13.690535410404628,
+        "50": 73.37858932563046,
+        "90": 288.569949041189,
+        "99": 718.9660752231404
+      },
+      "vertical_mean_G": -0.007458815186725174,
+      "inclination_samples": 2359296,
+      "azimuth_samples": 2359296
+    },
+    {
+      "label": "log tau = -1",
+      "file": "/home/mistflow/Documents/ISSI_2D/tau_slice_0.100.000000",
+      "shape": [
+        1536,
+        1536
+      ],
+      "time_s": 0.0,
+      "pixels": 2359296,
+      "zero_field_pixels": 0,
+      "zero_horizontal_pixels": 0,
+      "strength_mean_G": 69.61761846968255,
+      "strength_quantiles_G": {
+        "10": 6.972872693368455,
+        "50": 34.696217350608,
+        "90": 160.10598378518517,
+        "99": 517.0531523934511
+      },
+      "vertical_mean_G": 0.059291670109989605,
+      "inclination_samples": 2359296,
+      "azimuth_samples": 2359296
+    }
+  ]
+}

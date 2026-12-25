@@ -128,6 +128,34 @@ formation-height boundaries. The Python functions `physical_flow` and
 expose this switch. All comparisons retain fixed populations, radiation
 tensors, continuum and boundaries.
 
+## MURaM iso-tau field distributions
+
+The standalone script below compares field distributions from two MURaM
+horizontal optical-depth slices with the same grid and simulation time:
+
+```bash
+python 1d_depth_dependent_rf/plot_muram_field_histograms.py \
+  --tau-one /path/to/tau_slice_1.000.000000 \
+  --tau-tenth /path/to/tau_slice_0.100.000000 \
+  --outdir /path/to/new_output_directory
+```
+
+The output directory must be new. It contains a histogram figure and a JSON
+summary with filenames, time, grid dimensions and field-strength quantiles.
+Histograms use common bins and pixel percentages; logarithmic strength bins
+show percentages per bin, not a probability density per gauss. Zero fields
+are excluded from the strength and inclination plots; zero transverse fields
+are excluded from the azimuth plot. Their counts are recorded in the summary.
+
+The reader assumes little-endian float32 MURaM slice files with the first
+eight variables ordered as rho, vx, vy, vz, internal energy, Bx, By, Bz;
+verify this against the simulation's output configuration. The stored field
+is multiplied by sqrt(4 pi) to obtain gauss. Simulation x is treated as
+vertical, theta is measured from +x, and chi from +y towards +z. Confirm
+the sign of the vertical axis before interpreting theta as an outward
+inclination. These are area-weighted distributions on fixed optical-depth
+surfaces, not line-formation-height or response-function distributions.
+
 ## Why can U and V appear?
 
 The prescribed $\bar J^K_Q$ describe the **incident, profile-averaged
